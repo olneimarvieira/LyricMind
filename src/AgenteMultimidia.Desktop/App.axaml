@@ -1,0 +1,97 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="AgenteMultimidia.Desktop.App"
+             RequestedThemeVariant="Dark">
+
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="AppBg" Color="#0B0E14" />
+          <SolidColorBrush x:Key="HeaderBg" Color="#111622" />
+          <SolidColorBrush x:Key="CardBg" Color="#131823" />
+          <SolidColorBrush x:Key="SubCardBg" Color="#0E121B" />
+          <SolidColorBrush x:Key="ItemBg" Color="#1B2130" />
+          <SolidColorBrush x:Key="ItemHoverBg" Color="#252E42" />
+          <SolidColorBrush x:Key="BorderSubtle" Color="#22293A" />
+          <SolidColorBrush x:Key="BorderStrong" Color="#2F3950" />
+          <SolidColorBrush x:Key="TextPrimary" Color="#F1F5F9" />
+          <SolidColorBrush x:Key="TextSecondary" Color="#94A3B8" />
+          <SolidColorBrush x:Key="TextMuted" Color="#64748B" />
+          <SolidColorBrush x:Key="PillBg" Color="#0B0E14" />
+          <SolidColorBrush x:Key="BadgeBg" Color="#1B2334" />
+          <SolidColorBrush x:Key="OverlayBg" Color="#CC07090D" />
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="AppBg" Color="#F1F5F9" />
+          <SolidColorBrush x:Key="HeaderBg" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="CardBg" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="SubCardBg" Color="#F8FAFC" />
+          <SolidColorBrush x:Key="ItemBg" Color="#F1F5F9" />
+          <SolidColorBrush x:Key="ItemHoverBg" Color="#E2E8F0" />
+          <SolidColorBrush x:Key="BorderSubtle" Color="#E2E8F0" />
+          <SolidColorBrush x:Key="BorderStrong" Color="#CBD5E1" />
+          <SolidColorBrush x:Key="TextPrimary" Color="#0F172A" />
+          <SolidColorBrush x:Key="TextSecondary" Color="#475569" />
+          <SolidColorBrush x:Key="TextMuted" Color="#64748B" />
+          <SolidColorBrush x:Key="PillBg" Color="#E2E8F0" />
+          <SolidColorBrush x:Key="BadgeBg" Color="#E2E8F0" />
+          <SolidColorBrush x:Key="OverlayBg" Color="#990F172A" />
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+    </ResourceDictionary>
+  </Application.Resources>
+
+  <Application.Styles>
+    <FluentTheme />
+
+    <Style Selector="Button">
+      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="12,7" />
+      <Setter Property="FontSize" Value="12.5" />
+      <Setter Property="BorderThickness" Value="1" />
+    </Style>
+
+    <Style Selector="Button.secondary">
+      <Setter Property="Background" Value="{DynamicResource ItemBg}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}" />
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+    </Style>
+    <Style Selector="Button.secondary:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource ItemHoverBg}" />
+    </Style>
+
+    <Style Selector="Button.primary">
+      <Setter Property="Background" Value="#2563EB" />
+      <Setter Property="BorderBrush" Value="#3B82F6" />
+      <Setter Property="Foreground" Value="#FFFFFF" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="Button.primary:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#1D4ED8" />
+    </Style>
+
+    <Style Selector="Border.card">
+      <Setter Property="Background" Value="{DynamicResource CardBg}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderSubtle}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="12" />
+    </Style>
+
+    <Style Selector="TextBox">
+      <Setter Property="Background" Value="{DynamicResource SubCardBg}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}" />
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="10,7" />
+    </Style>
+
+    <Style Selector="ComboBox">
+      <Setter Property="Background" Value="{DynamicResource SubCardBg}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}" />
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+      <Setter Property="CornerRadius" Value="8" />
+    </Style>
+  </Application.Styles>
+</Application>

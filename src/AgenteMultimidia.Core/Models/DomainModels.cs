@@ -1,0 +1,116 @@
+namespace AgenteMultimidia.Core.Models;
+
+public enum AudioProfile
+{
+    FullMix,
+    VocalAux
+}
+
+public enum AudioSourceKind
+{
+    SystemDevice,
+    NdiVirtualInput,
+    DanteVirtualSoundcard,
+    Microphone
+}
+
+public enum SttProviderKind
+{
+    WhisperLocal,
+    Groq,
+    Deepgram
+}
+
+public enum ProjectionKind
+{
+    Holyrics,
+    SpresenterMidi,
+    ProPresenter
+}
+
+public enum AlignmentAction
+{
+    Hold,
+    Advance,
+    Jump
+}
+
+public enum ServicePhase
+{
+    Waiting,
+    Worship,
+    Sermon
+}
+
+public sealed record Slide(int Index, string Text, string? Section = null)
+{
+    public bool IsChorusLike
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(Section))
+            {
+                return false;
+            }
+
+            string label = Section.ToLowerInvariant();
+            return label.Contains("refrao", StringComparison.Ordinal)
+                || label.Contains("refrão", StringComparison.Ordinal)
+                || label.Contains("chorus", StringComparison.Ordinal)
+                || label.Contains("ponte", StringComparison.Ordinal)
+                || label.Contains("bridge", StringComparison.Ordinal)
+                || label.Contains("coro", StringComparison.Ordinal);
+        }
+    }
+}
+
+public sealed record Song(string Id, string Title, string Artist = "", IReadOnlyList<Slide>? Slides = null)
+{
+    public IReadOnlyList<Slide> Items { get; } = Slides ?? [];
+}
+
+public sealed record TranscriptChunk(string Text, double TimestampSeconds, bool IsFinal = false, double Confidence = 1.0);
+
+public sealed record AlignmentDecision(
+    AlignmentAction Action,
+    int CurrentIndex,
+    int TargetIndex,
+    double Confidence,
+    string Reason,
+    IReadOnlyDictionary<int, double>? Scores = null);
+
+public sealed record MatchCandidate(Song Song, double Score, int MatchedSlideIndex);
+
+public sealed record BibleReference(
+    string Book,
+    int Chapter,
+    int VerseStart,
+    int? VerseEnd = null,
+    string? Version = null,
+    bool ResolvedFromContext = false)
+{
+    public string Formatted => VerseEnd is int end && end > VerseStart
+        ? $"{Book} {Chapter}:{VerseStart}-{end}"
+        : $"{Book} {Chapter}:{VerseStart}";
+}
+
+public sealed class AppSettings
+{
+    public AudioSourceKind AudioSource { get; set; } = AudioSourceKind.NdiVirtualInput;
+    public string AudioDeviceName { get; set; } = "vMix (NDI Virtual Input)";
+    public AudioProfile AudioProfile { get; set; } = AudioProfile.FullMix;
+
+    public SttProviderKind WorshipStt { get; set; } = SttProviderKind.WhisperLocal;
+    public SttProviderKind SermonStt { get; set; } = SttProviderKind.WhisperLocal;
+    public string WhisperModelPath { get; set; } = "models/ggml-large-v3-turbo-q5_0.bin";
+    public string DeepgramApiKey { get; set; } = string.Empty;
+    public string GroqApiKey { get; set; } = string.Empty;
+
+    public ProjectionKind Projection { get; set; } = ProjectionKind.Holyrics;
+    public string HolyricsBaseUrl { get; set; } = "http://127.0.0.1:8080";
+    public string HolyricsToken { get; set; } = string.Empty;
+
+    public string DefaultBibleVersion { get; set; } = "ARA";
+    public bool StartInShadowMode { get; set; } = true;
+    public string Theme { get; set; } = "Escuro";
+}

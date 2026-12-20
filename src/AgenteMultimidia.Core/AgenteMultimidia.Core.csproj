@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>AgenteMultimidia.Core</RootNamespace>
+    <AssemblyName>AgenteMultimidia.Core</AssemblyName>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,64 @@
+# Segredos, credenciais e configurações locais
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+settings.json
+secrets.json
+appsettings.Development.json
+
+# Documentos locais com referências pessoais, checklists internos e guias pendentes de decisão (preservados localmente)
+docs/analise_cultos_ibrem.md
+data/examples/referencias_youtube.md
+docs/OPEN_SOURCE_READINESS.md
+docs/Guia_Conexao_Holyrics_LyricMind.pdf
+docs/Guia_Conexao_Holyrics_LyricMind.html
+
+# Sistema operacional e caches locais da máquina
+.DS_Store
+Thumbs.db
+/.local/
+/Library/
+*.log
+
+# Python (protótipo Fase 0 / scripts)
+/.venv/
+/venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+/build/
+/dist/
+
+# Áudios, vídeos, legendas, gravações de culto e modelos ML pesados
+/data/audio/
+/data/recordings/
+/models/
+*.wav
+*.mp3
+*.m4a
+*.webm
+*.mp4
+*.mov
+*.flac
+*.ogg
+*.vtt
+*.srt
+*.bin
+*.gguf
+*.onnx
+*.safetensors
+
+# .NET e IDEs
+bin/
+obj/
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+TestResults/
