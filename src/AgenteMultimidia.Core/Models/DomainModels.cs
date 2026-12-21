@@ -87,12 +87,53 @@ public sealed record BibleReference(
     int VerseStart,
     int? VerseEnd = null,
     string? Version = null,
-    bool ResolvedFromContext = false)
+    bool ResolvedFromContext = false,
+    bool IsImplicitVerseOne = false)
 {
     public string Formatted => VerseEnd is int end && end > VerseStart
         ? $"{Book} {Chapter}:{VerseStart}-{end}"
         : $"{Book} {Chapter}:{VerseStart}";
 }
+
+public enum BibleNavigationDirection
+{
+    Next,
+    Previous
+}
+
+public sealed record BibleVoiceCommand(
+    BibleNavigationDirection Direction,
+    int Steps,
+    string MatchedPhrase);
+
+public enum BibleTextLookupStatus
+{
+    Found,
+    VersionUnavailable,
+    PassageNotFound,
+    OutOfChapterBounds,
+    Error
+}
+
+public sealed record BibleTextLookupResult(
+    BibleTextLookupStatus Status,
+    string? Text = null,
+    string? SourceName = null,
+    int? ChapterVerseCount = null,
+    string? Message = null);
+
+public sealed record BibleConsultationMetadata(
+    string TranslationName,
+    string License,
+    string Attribution,
+    string SourceUrl);
+
+public sealed record BibleConsultationResult(
+    BibleTextLookupStatus Status,
+    string? Text = null,
+    BibleConsultationMetadata? Metadata = null,
+    int? ConsultationChapterVerseCount = null,
+    string? Message = null);
 
 public sealed class AppSettings
 {
@@ -113,4 +154,10 @@ public sealed class AppSettings
     public string DefaultBibleVersion { get; set; } = "ARA";
     public bool StartInShadowMode { get; set; } = true;
     public string Theme { get; set; } = "Escuro";
+
+    // Registro local de auditoria por culto/evento (opt-in por padrão; somente texto, sem áudio nem segredos)
+    public bool EnableAuditLogging { get; set; }
+    public int AuditLogRetentionDays { get; set; } = 30;
+    public string ActiveEventId { get; set; } = string.Empty;
+    public string ActiveEventName { get; set; } = string.Empty;
 }

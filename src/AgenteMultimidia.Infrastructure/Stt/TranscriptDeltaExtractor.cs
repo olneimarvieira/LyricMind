@@ -80,18 +80,90 @@ public static class TranscriptDeltaExtractor
             return string.Empty;
         }
 
-        if (overlap > 0 && overlap < currRaw.Length)
+        if (overlap > 0)
         {
-            return string.Join(' ', currRaw[overlap..]).Trim();
+            int rawStart = MapTokenIndexToRawWordIndex(currRaw, overlap);
+            return rawStart < currRaw.Length
+                ? string.Join(' ', currRaw[rawStart..]).Trim()
+                : string.Empty;
         }
 
-        if (overlap > 0)
+        // Proteção contra tremor de 1 palavra no início da janela deslizante de 4s do Whisper:
+        // se o final de `currTokens` já coincide com o final de `prevTokens`, não há palavras novas.
+        int endCheck = Math.Min(3, Math.Min(prevTokens.Length, currTokens.Length));
+        if (endCheck >= 2 && SuffixEquals(prevTokens, currTokens, endCheck))
         {
             return string.Empty;
         }
 
-        // Sem sobreposição exata (ex.: mudança de frase ou leve correção): emite as últimas 4 palavras
+        // Busca âncora interna (2+ palavras consecutivas da metade final de `prevTokens` dentro de `currTokens`)
+        // para extrair apenas o que realmente veio DEPOIS, sem reemitir a cauda antiga.
+        int minAnchor = Math.Min(2, Math.Min(prevTokens.Length, currTokens.Length));
+        int bestAnchorEndInCurr = -1;
+        int bestAnchorLen = 0;
+        int prevSearchStart = Math.Max(0, prevTokens.Length - Math.Max(8, currTokens.Length));
+        for (int pStart = prevSearchStart; pStart <= prevTokens.Length - minAnchor; pStart++)
+        {
+            for (int cStart = 0; cStart <= currTokens.Length - minAnchor; cStart++)
+            {
+                int len = 0;
+                while (pStart + len < prevTokens.Length
+                    && cStart + len < currTokens.Length
+                    && string.Equals(prevTokens[pStart + len], currTokens[cStart + len], StringComparison.Ordinal))
+                {
+                    len++;
+                }
+
+                if (len >= minAnchor && (len > bestAnchorLen || (len == bestAnchorLen && cStart + len > bestAnchorEndInCurr)))
+                {
+                    bestAnchorLen = len;
+                    bestAnchorEndInCurr = cStart + len;
+                }
+            }
+        }
+
+        if (bestAnchorLen >= minAnchor)
+        {
+            int rawStart = MapTokenIndexToRawWordIndex(currRaw, bestAnchorEndInCurr);
+            if (rawStart >= currRaw.Length)
+            {
+                return string.Empty;
+            }
+
+            return string.Join(' ', currRaw[rawStart..]).Trim();
+        }
+
+        // Sem sobreposição nem âncora (frase realmente nova): emite as últimas 4 palavras
         int take = Math.Min(4, currRaw.Length);
         return string.Join(' ', currRaw[^take..]).Trim();
+    }
+
+    private static int MapTokenIndexToRawWordIndex(string[] rawWords, int tokenCountToSkip)
+    {
+        int consumed = 0;
+        for (int i = 0; i < rawWords.Length; i++)
+        {
+            if (consumed >= tokenCountToSkip)
+            {
+                return i;
+            }
+
+            consumed += TextNormalizer.Tokenize(rawWords[i]).Length;
+        }
+
+        return rawWords.Length;
+    }
+
+    private static bool SuffixEquals(string[] a, string[] b, int count)
+    {
+        for (int i = 1; i <= count; i++)
+        {
+            if (!string.Equals(a[^i], b[^i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }

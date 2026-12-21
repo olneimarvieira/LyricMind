@@ -31,4 +31,24 @@ public sealed class TranscriptDeltaExtractorTests
         Assert.True(TranscriptDeltaExtractor.IsHallucination("[Música]"));
         Assert.False(TranscriptDeltaExtractor.IsHallucination("Romanos 6:10"));
     }
+
+    [Fact]
+    public void ExtractDelta_DoesNotReemitTailOnEarlyWindowJitter()
+    {
+        string delta = TranscriptDeltaExtractor.ExtractDelta(
+            "Ao romper da nova aurora ergue-se a nossa voz",
+            "Ao romper na nova aurora ergue-se a nossa voz");
+
+        Assert.Equal(string.Empty, delta);
+    }
+
+    [Fact]
+    public void ExtractDelta_UsesInteriorAnchorToEmitOnlyNewWordsAfterJitter()
+    {
+        string delta = TranscriptDeltaExtractor.ExtractDelta(
+            "Ao romper da nova aurora ergue-se",
+            "Ao romper na nova aurora ergue-se a nossa voz");
+
+        Assert.Equal("a nossa voz", delta);
+    }
 }

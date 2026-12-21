@@ -3,10 +3,15 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="LyricMind"
+BUNDLE_ID="com.lyricmind.desktop"
 ICON_SRC="$ROOT_DIR/src/AgenteMultimidia.Desktop/Assets/app-icon-dock.png"
 BIN_DIR="$ROOT_DIR/src/AgenteMultimidia.Desktop/bin/Debug/net10.0"
-APP_DIR="$ROOT_DIR/dist/${APP_NAME}.app"
-ICONSET_DIR="/tmp/${APP_NAME}.iconset"
+APP_DIR="${1:-$ROOT_DIR/dist/${APP_NAME}.app}"
+STAGE_DIR="/tmp/${APP_NAME}.stage.$$"
+STAGE_APP="$STAGE_DIR/${APP_NAME}.app"
+ICONSET_DIR="/tmp/${APP_NAME}.iconset.$$"
+
+trap 'rm -rf "$ICONSET_DIR" "$STAGE_DIR"' EXIT
 
 if [[ ! -f "$ICON_SRC" ]]; then
   echo "Ícone não encontrado em: $ICON_SRC" >&2
@@ -18,8 +23,8 @@ if [[ ! -f "$BIN_DIR/AgenteMultimidia.Desktop" ]]; then
   exit 1
 fi
 
-rm -rf "$ICONSET_DIR" "$APP_DIR"
-mkdir -p "$ICONSET_DIR" "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+rm -rf "$ICONSET_DIR" "$STAGE_DIR"
+mkdir -p "$ICONSET_DIR" "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
 
 # Gera tamanhos PNG e empacota em .icns (formato nativo PNG-in-ICNS do macOS)
 sips -s format png -z 128 128   "$ICON_SRC" --out "$ICONSET_DIR/ic07.png" >/dev/null
@@ -27,7 +32,8 @@ sips -s format png -z 256 256   "$ICON_SRC" --out "$ICONSET_DIR/ic08.png" >/dev/
 sips -s format png -z 512 512   "$ICON_SRC" --out "$ICONSET_DIR/ic09.png" >/dev/null
 sips -s format png -z 1024 1024 "$ICON_SRC" --out "$ICONSET_DIR/ic10.png" >/dev/null
 
-/usr/local/bin/python3.13 - "$ICONSET_DIR" "$APP_DIR/Contents/Resources/AppIcon.icns" <<'PY'
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || echo /usr/local/bin/python3.13)}"
+"$PYTHON_BIN" - "$ICONSET_DIR" "$STAGE_APP/Contents/Resources/AppIcon.icns" <<'PY'
 import struct, sys
 from pathlib import Path
 
@@ -42,10 +48,26 @@ out_path.write_bytes(b"icns" + struct.pack(">I", 8 + len(body)) + body)
 PY
 rm -rf "$ICONSET_DIR"
 
-# Copia build atual para dentro do bundle .app
-cp -R "$BIN_DIR"/* "$APP_DIR/Contents/MacOS/"
+# Monta e assina em /tmp (fora de diretórios sincronizados pelo iCloud/File Provider,
+# onde FinderInfo/fpfs#P impedem o codesign) mantendo apenas runtimes nativos do macOS
+for entry in "$BIN_DIR"/*; do
+  name="$(basename "$entry")"
+  if [[ "$name" == "runtimes" ]]; then
+    continue
+  fi
+  cp -RX "$entry" "$STAGE_APP/Contents/MacOS/"
+done
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+if [[ -d "$BIN_DIR/runtimes" ]]; then
+  mkdir -p "$STAGE_APP/Contents/MacOS/runtimes"
+  for rid in osx osx-arm64 osx-x64 macos-arm64 macos-x64; do
+    if [[ -d "$BIN_DIR/runtimes/$rid" ]]; then
+      cp -RX "$BIN_DIR/runtimes/$rid" "$STAGE_APP/Contents/MacOS/runtimes/"
+    fi
+  done
+fi
+
+cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -70,11 +92,26 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>O LyricMind usa o microfone ou entrada de áudio para transcrever louvores e versículos em tempo real.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>O LyricMind acessa a rede local para se conectar ao Holyrics API Server no computador da cabine.</string>
 </dict>
 </plist>
 PLIST
 
-# Assinatura ad-hoc para o macOS reconhecer a identidade do bundle ao pedir permissão de Microfone
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+xattr -cr "$STAGE_APP"
+codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$STAGE_APP"
+codesign --verify --deep --strict "$STAGE_APP"
 
-echo "Bundle criado com sucesso: $APP_DIR"
+mkdir -p "$(dirname "$APP_DIR")"
+rm -rf "$APP_DIR"
+mv "$STAGE_APP" "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
+
+SIGN_INFO="$(codesign -dv --verbose=2 "$APP_DIR" 2>&1)"
+if ! grep -q "Identifier=${BUNDLE_ID}" <<<"$SIGN_INFO" || grep -q "Info.plist=not bound" <<<"$SIGN_INFO"; then
+  echo "Falha na verificação de assinatura/identidade do bundle:" >&2
+  echo "$SIGN_INFO" >&2
+  exit 1
+fi
+
+echo "Bundle criado e assinado com sucesso: $APP_DIR ($BUNDLE_ID)"

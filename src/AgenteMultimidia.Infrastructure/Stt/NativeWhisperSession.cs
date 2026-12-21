@@ -193,6 +193,8 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
 
                 if (count < SampleRate || effectiveRms < SilenceRmsThreshold)
                 {
+                    // Janela inteira em silêncio: limpa `prevText` para permitir uma nova ordem idêntica intencional após pausa.
+                    prevText = string.Empty;
                     onEvent(new NativeWhisperEvent("silence", TimestampSeconds: nowSec));
                     continue;
                 }
@@ -210,6 +212,8 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
 
                 if (string.IsNullOrWhiteSpace(fullText))
                 {
+                    // Fala anterior já saiu completamente da janela de 4s: limpa `prevText` para não engolir repetição intencional.
+                    prevText = string.Empty;
                     onEvent(new NativeWhisperEvent("silence", TimestampSeconds: nowSec, LatencyMs: latMs));
                     continue;
                 }
@@ -329,11 +333,13 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
                         }
                         else
                         {
+                            prevText = string.Empty;
                             onEvent(new NativeWhisperEvent("silence", TimestampSeconds: elapsed, LatencyMs: latMs));
                         }
                     }
                     else
                     {
+                        prevText = string.Empty;
                         onEvent(new NativeWhisperEvent("silence", TimestampSeconds: elapsed));
                     }
                 }

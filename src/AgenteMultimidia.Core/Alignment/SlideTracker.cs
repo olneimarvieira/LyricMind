@@ -12,17 +12,36 @@ public sealed record SlideTrackerOptions
     public double MinConfidence { get; init; } = 0.64;
     public double AnticipationConfidence { get; init; } = 0.72;
     public double ExactAdvanceConfidence { get; init; } = 0.74;
+    public double FuzzyTailAdvanceConfidence { get; init; } = 0.76;
+    public double NextOpeningAdvanceConfidence { get; init; } = 0.78;
     public double JumpConfidence { get; init; } = 0.80;
+    public int SingleHitJumpMinWords { get; init; } = 6;
+    public double SingleHitJumpConfidence { get; init; } = 0.88;
+    public double SingleHitJumpMargin { get; init; } = 0.16;
+    public double ConfirmedJumpMargin { get; init; } = 0.10;
+    public double RecentBackwardGuardSeconds { get; init; } = 6.0;
+    public double WindowOverlapDedupeSeconds { get; init; } = 3.5;
     public double CooldownSeconds { get; init; } = 1.6;
     public double CurrentSlideBias { get; init; } = 0.08;
     public double NextSlideBias { get; init; } = 0.10;
     public double SectionJumpBias { get; init; } = 0.05;
 }
 
+public sealed record SlideTrackerState(
+    int CurrentIndex,
+    double LastChangeSeconds,
+    double LastChunkSeconds,
+    int RecentlyLeftSlideIndex,
+    double RecentlyLeftSeconds,
+    int PendingJumpTarget,
+    int PendingJumpHits,
+    string[] WindowSnapshot);
+
 /// <summary>
 /// Alinhador em tempo real para passagem automática de slides (P0).
-/// Inclui antecipação nas últimas palavras, avaliação combinada de cauda curta (4) e longa (8),
-/// pulo estrutural para refrão/ponte, cooldown anti-tremor e HOLD em falas espontâneas.
+/// Inclui proteção contra oscilação (limpeza de janela + filtro de eco de cauda),
+/// confirmação de saltos não-lineares, desempate por proximidade em slides repetidos,
+/// deduplicação de janelas cumulativas e resiliência a reinício de relógio.
 /// </summary>
 public sealed class SlideTracker
 {
@@ -31,6 +50,11 @@ public sealed class SlideTracker
     private readonly Queue<string> _window = new();
     private readonly Dictionary<int, string[]> _slideTokens = [];
     private double _lastChangeSeconds = -1e9;
+    private double _lastChunkSeconds = -1e9;
+    private int _recentlyLeftSlideIndex = -1;
+    private double _recentlyLeftSeconds = -1e9;
+    private int _pendingJumpTarget = -1;
+    private int _pendingJumpHits;
 
     public SlideTracker(Song song, SlideTrackerOptions? options = null, int startIndex = 0)
     {
@@ -53,26 +77,108 @@ public sealed class SlideTracker
     public int CurrentIndex { get; private set; }
     public Song Song => _song;
 
+    public SlideTrackerState CaptureState() =>
+        new(
+            CurrentIndex,
+            _lastChangeSeconds,
+            _lastChunkSeconds,
+            _recentlyLeftSlideIndex,
+            _recentlyLeftSeconds,
+            _pendingJumpTarget,
+            _pendingJumpHits,
+            [.. _window]);
+
+    public void RestoreState(SlideTrackerState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        CurrentIndex = Math.Clamp(state.CurrentIndex, 0, _song.Items.Count - 1);
+        _lastChangeSeconds = state.LastChangeSeconds;
+        _lastChunkSeconds = state.LastChunkSeconds;
+        _recentlyLeftSlideIndex = state.RecentlyLeftSlideIndex;
+        _recentlyLeftSeconds = state.RecentlyLeftSeconds;
+        _pendingJumpTarget = state.PendingJumpTarget;
+        _pendingJumpHits = state.PendingJumpHits;
+        _window.Clear();
+        foreach (string word in state.WindowSnapshot)
+        {
+            _window.Enqueue(word);
+        }
+    }
+
     public void SetCurrentIndex(int index, double? timestampSeconds = null)
     {
-        CurrentIndex = Math.Clamp(index, 0, _song.Items.Count - 1);
+        int clamped = Math.Clamp(index, 0, _song.Items.Count - 1);
+        if (clamped != CurrentIndex)
+        {
+            _recentlyLeftSlideIndex = CurrentIndex;
+            _recentlyLeftSeconds = timestampSeconds ?? _lastChunkSeconds;
+        }
+
+        CurrentIndex = clamped;
+        ClearPendingJump();
         if (timestampSeconds.HasValue)
         {
             _lastChangeSeconds = timestampSeconds.Value;
         }
     }
 
-    public void ResetWindow() => _window.Clear();
+    public void ResetWindow()
+    {
+        _window.Clear();
+        ClearPendingJump();
+    }
+
+    /// <summary>
+    /// Reinicia marcas temporais dependentes da sessão (ex.: ao reiniciar microfone/replay com relógio em 0s),
+    /// evitando cooldown preso quando o novo relógio é menor que o timestamp da sessão anterior.
+    /// </summary>
+    public void ResetTiming()
+    {
+        _lastChangeSeconds = -1e9;
+        _lastChunkSeconds = -1e9;
+        _recentlyLeftSlideIndex = -1;
+        _recentlyLeftSeconds = -1e9;
+        ClearPendingJump();
+    }
 
     public AlignmentDecision Update(TranscriptChunk chunk)
     {
-        string[] newWords = TextNormalizer.Tokenize(chunk.Text);
-        if (newWords.Length == 0)
+        string[] incomingTokens = TextNormalizer.Tokenize(chunk.Text);
+        if (incomingTokens.Length == 0)
         {
             return new AlignmentDecision(AlignmentAction.Hold, CurrentIndex, CurrentIndex, 0.0, "Trecho vazio");
         }
 
-        foreach (string word in newWords)
+        // Detecta reinício de relógio (ex.: microfone/WAV reiniciado em 0.0s) para nunca travar em cooldown prolongado.
+        if ((_lastChangeSeconds > -1e8 && chunk.TimestampSeconds < _lastChangeSeconds)
+            || (_lastChunkSeconds > -1e8 && chunk.TimestampSeconds < _lastChunkSeconds))
+        {
+            ResetTiming();
+        }
+
+        bool inCooldown = _lastChangeSeconds > -1e8
+            && (chunk.TimestampSeconds - _lastChangeSeconds) < _options.CooldownSeconds;
+
+        // Durante cooldown imediatamente após trocar de slide, descarta eco atrasado da janela do slide recém-deixado
+        // para não envenenar `_window` nem puxar o tracker de volta (ex.: oscilação 4 -> 5 -> 4).
+        if (inCooldown && IsLaggingEchoOfPreviousSlide(incomingTokens))
+        {
+            _lastChunkSeconds = chunk.TimestampSeconds;
+            return new AlignmentDecision(
+                AlignmentAction.Hold,
+                CurrentIndex,
+                CurrentIndex,
+                0.0,
+                "Em cooldown (eco do slide anterior ignorado)");
+        }
+
+        bool withinOverlapWindow = _lastChunkSeconds > -1e8
+            && (chunk.TimestampSeconds - _lastChunkSeconds) <= _options.WindowOverlapDedupeSeconds;
+        int overlapCount = withinOverlapWindow ? ComputeWindowOverlap(incomingTokens) : 0;
+        string[] freshTokens = overlapCount > 0 ? incomingTokens[overlapCount..] : incomingTokens;
+        bool hasFreshWords = freshTokens.Length > 0;
+
+        foreach (string word in freshTokens)
         {
             _window.Enqueue(word);
             while (_window.Count > _options.WindowWords)
@@ -81,136 +187,687 @@ public sealed class SlideTracker
             }
         }
 
-        if ((chunk.TimestampSeconds - _lastChangeSeconds) < _options.CooldownSeconds)
-        {
-            return new AlignmentDecision(AlignmentAction.Hold, CurrentIndex, CurrentIndex, 0.0, "Em cooldown após troca recente");
-        }
-
+        _lastChunkSeconds = chunk.TimestampSeconds;
         string[] windowWords = [.. _window];
+
+        if (inCooldown)
+        {
+            double cooldownConfidence = windowWords.Length > 0
+                ? EvaluateCurrentSlideRawScore(windowWords)
+                : 0.0;
+            return new AlignmentDecision(
+                AlignmentAction.Hold,
+                CurrentIndex,
+                CurrentIndex,
+                Math.Round(cooldownConfidence, 4),
+                "Em cooldown após troca recente");
+        }
 
         // 1. Antecipação pelo fim do slide atual (opcional — desligada no Modo Exato padrão)
         bool hasNext = CurrentIndex + 1 < _song.Items.Count;
-        if (hasNext && _options.EnableAnticipation)
+        if (hasNext && _options.EnableAnticipation && hasFreshWords)
         {
-            double antScore = ComputeAnticipationScore(windowWords);
+            double antScore = ComputeTailMatchScore(windowWords, freshTokens, requireUniqueInSlide: true);
             if (antScore >= _options.AnticipationConfidence)
             {
-                int previous = CurrentIndex;
-                CurrentIndex = previous + 1;
-                _lastChangeSeconds = chunk.TimestampSeconds;
-                return new AlignmentDecision(
+                return CommitTransition(
                     AlignmentAction.Advance,
-                    previous,
-                    CurrentIndex,
+                    CurrentIndex + 1,
+                    chunk.TimestampSeconds,
                     Math.Round(antScore, 4),
-                    $"Antecipação no fim do slide {previous}");
+                    $"Antecipação no fim do slide {CurrentIndex}");
             }
         }
 
-        // 2. Pontuação combinando cauda longa (8) e cauda curta (4) para responder rápido a transições
-        Dictionary<int, double> scores = ScoreSlides(windowWords);
-        KeyValuePair<int, double> best = scores.MaxBy(kv => kv.Value);
-        double currentScore = scores[CurrentIndex];
+        // 2. Pontuação combinando cauda longa (8) e cauda curta (4), sem deixar Clamp(1.0) destruir desempates
+        SlideRanking ranking = ScoreSlides(windowWords);
+        double currentScore = ranking.ClampedScores[CurrentIndex];
+        double currentRaw = ranking.RawScores[CurrentIndex];
+        double nextRaw = hasNext ? ranking.RawScores[CurrentIndex + 1] : 0.0;
 
-        // No Modo Exato, se o cantor terminou a última linha do slide atual com alta confiança,
-        // avança somente quando a frase inteira foi concluída (sem antecipar antes de terminar).
-        if (hasNext && !_options.EnableAnticipation && windowWords.Length >= 3)
+        // No Modo Exato, avança ao concluir o fim do slide atual apenas com evidência nova,
+        // correspondência real no slide atual e cauda não ambígua dentro do mesmo slide.
+        // Aceita tanto cauda exata (>= 0.86) quanto alinhamento ordenado de cauda tolerando
+        // 1 palavra trocada, omitida ou inserida pelo STT (>= FuzzyTailAdvanceConfidence).
+        if (hasNext && !_options.EnableAnticipation && hasFreshWords && windowWords.Length >= 3 && currentRaw >= 0.55)
         {
-            double exactTail = ComputeAnticipationScore(windowWords);
+            double exactTail = ComputeTailMatchScore(windowWords, freshTokens, requireUniqueInSlide: true);
             if (exactTail >= 0.86)
             {
-                int previous = CurrentIndex;
-                CurrentIndex = previous + 1;
-                _lastChangeSeconds = chunk.TimestampSeconds;
-                return new AlignmentDecision(
+                return CommitTransition(
                     AlignmentAction.Advance,
-                    previous,
-                    CurrentIndex,
+                    CurrentIndex + 1,
+                    chunk.TimestampSeconds,
                     Math.Round(exactTail, 4),
-                    $"Fim exato do slide {previous} concluído",
-                    scores);
+                    $"Fim exato do slide {CurrentIndex} concluído",
+                    ranking.ClampedScores);
+            }
+
+            double fuzzyEnd = ComputeFuzzyEndingMatchScore(windowWords, freshTokens, requireUniqueInSlide: true);
+            if (fuzzyEnd >= _options.FuzzyTailAdvanceConfidence)
+            {
+                return CommitTransition(
+                    AlignmentAction.Advance,
+                    CurrentIndex + 1,
+                    chunk.TimestampSeconds,
+                    Math.Round(fuzzyEnd, 4),
+                    $"Fim do slide {CurrentIndex} concluído por similaridade",
+                    ranking.ClampedScores);
             }
         }
 
-        if (best.Value < _options.MinConfidence)
+        // 2B. Detecção rápida do início do PRÓXIMO slide (`CurrentIndex + 1`) quando a janela ainda mistura
+        //     palavras finais do slide atual com as primeiras 3-5 palavras do próximo (mesmo com 1 palavra trocada/omitida).
+        //     Só atua para `CurrentIndex + 1`, exigindo margem clara sobre o slide atual para não disparar em slides parecidos.
+        if (hasNext && hasFreshWords && windowWords.Length >= 3)
         {
-            return new AlignmentDecision(
-                AlignmentAction.Hold,
-                CurrentIndex,
-                CurrentIndex,
-                best.Value,
-                "Confiança baixa (possível espontâneo/ministração)",
-                scores);
+            double nextOpening = ComputeNextSlideOpeningScore(windowWords, freshTokens, out double currentTailConflict);
+            if (nextOpening >= _options.NextOpeningAdvanceConfidence
+                && (nextOpening - currentTailConflict) >= 0.20)
+            {
+                return CommitTransition(
+                    AlignmentAction.Advance,
+                    CurrentIndex + 1,
+                    chunk.TimestampSeconds,
+                    Math.Round(nextOpening, 4),
+                    "Início do próximo slide detectado por similaridade",
+                    ranking.ClampedScores);
+            }
         }
 
-        if (best.Key == CurrentIndex)
+        if (ranking.BestClampedScore < _options.MinConfidence)
         {
+            ClearPendingJump();
             return new AlignmentDecision(
                 AlignmentAction.Hold,
                 CurrentIndex,
                 CurrentIndex,
-                best.Value,
+                ranking.BestClampedScore,
+                "Confiança baixa (possível espontâneo/ministração)",
+                ranking.ClampedScores);
+        }
+
+        if (ranking.BestIndex == CurrentIndex)
+        {
+            ClearPendingJump();
+            return new AlignmentDecision(
+                AlignmentAction.Hold,
+                CurrentIndex,
+                CurrentIndex,
+                ranking.BestClampedScore,
                 "Permanece no slide atual",
-                scores);
+                ranking.ClampedScores);
         }
 
         // 3. Avanço direto para o próximo slide (exige margem clara sobre o slide atual no modo exato)
         double minNextScore = _options.EnableAnticipation ? _options.MinConfidence : _options.ExactAdvanceConfidence;
         double minNextMargin = _options.EnableAnticipation ? 0.0 : 0.06;
-        if (best.Key == CurrentIndex + 1 && best.Value >= minNextScore && (best.Value - currentScore) >= minNextMargin)
+        if (ranking.BestIndex == CurrentIndex + 1
+            && ranking.BestClampedScore >= minNextScore
+            && (ranking.BestRankedScore - ranking.CurrentRankedScore) >= minNextMargin)
         {
-            int previous = CurrentIndex;
-            CurrentIndex = best.Key;
-            _lastChangeSeconds = chunk.TimestampSeconds;
-            return new AlignmentDecision(
+            return CommitTransition(
                 AlignmentAction.Advance,
-                previous,
-                CurrentIndex,
-                best.Value,
+                ranking.BestIndex,
+                chunk.TimestampSeconds,
+                ranking.BestClampedScore,
                 "Início do próximo slide detectado",
-                scores);
+                ranking.ClampedScores);
         }
 
-        // 4. Pulo não-linear (ex.: volta ao refrão ou início)
-        if (best.Value >= _options.JumpConfidence && (best.Value - currentScore) >= 0.08)
+        // 4. Pulo não-linear (ex.: volta ao refrão ou ponte):
+        //    - Exige evidência longa e inequívoca para salto em 1 único chunk, OU 2 chunks consistentes para o mesmo slide.
+        //    - Protege contra retorno imediato ao slide recém-deixado em 1 único trecho.
+        bool isRecentBackward = ranking.BestIndex == _recentlyLeftSlideIndex
+            && _recentlyLeftSeconds > -1e8
+            && (chunk.TimestampSeconds - _recentlyLeftSeconds) < _options.RecentBackwardGuardSeconds;
+
+        double longMarginOverCurrent = ranking.BestLongRawScore - ranking.LongRawScores[CurrentIndex];
+        double longMarginOverNext = hasNext
+            ? ranking.BestLongRawScore - ranking.LongRawScores[CurrentIndex + 1]
+            : ranking.BestLongRawScore;
+        int targetTokenCount = _slideTokens.TryGetValue(ranking.BestIndex, out string[]? tTokens) ? tTokens.Length : 0;
+        int requiredSingleHitWords = targetTokenCount is >= 4 and < 6
+            ? targetTokenCount
+            : _options.SingleHitJumpMinWords;
+
+        // Salto em 1 único chunk exige correspondência na janela LONGA (`BestLongRawScore`, >= 6 palavras),
+        // nunca apenas em `shortText` (3-4 palavras) misturado com palavras do slide anterior.
+        bool strongSingleHitJump = !isRecentBackward
+            && hasFreshWords
+            && ranking.LongWindowWordCount >= requiredSingleHitWords
+            && ranking.BestLongRawScore >= _options.SingleHitJumpConfidence
+            && longMarginOverCurrent >= _options.SingleHitJumpMargin
+            && longMarginOverNext >= 0.10;
+
+        bool qualifiesForJumpConfirmation = ranking.BestClampedScore >= _options.JumpConfidence
+            && (ranking.BestRankedScore - ranking.CurrentRankedScore) >= _options.ConfirmedJumpMargin
+            && (!hasNext || (ranking.BestRankedScore - ranking.NextRankedScore) >= 0.06);
+
+        if (strongSingleHitJump)
         {
-            int previous = CurrentIndex;
-            CurrentIndex = best.Key;
-            _lastChangeSeconds = chunk.TimestampSeconds;
-            return new AlignmentDecision(
+            return CommitTransition(
                 AlignmentAction.Jump,
-                previous,
-                CurrentIndex,
-                best.Value,
-                $"Pulo estrutural para o slide {best.Key}",
-                scores);
+                ranking.BestIndex,
+                chunk.TimestampSeconds,
+                ranking.BestClampedScore,
+                $"Pulo estrutural para o slide {ranking.BestIndex}",
+                ranking.ClampedScores);
         }
 
+        if (qualifiesForJumpConfirmation)
+        {
+            if (hasFreshWords)
+            {
+                if (_pendingJumpTarget == ranking.BestIndex)
+                {
+                    _pendingJumpHits++;
+                }
+                else
+                {
+                    _pendingJumpTarget = ranking.BestIndex;
+                    _pendingJumpHits = 1;
+                }
+            }
+
+            if (_pendingJumpHits >= 2)
+            {
+                return CommitTransition(
+                    AlignmentAction.Jump,
+                    ranking.BestIndex,
+                    chunk.TimestampSeconds,
+                    ranking.BestClampedScore,
+                    $"Pulo estrutural confirmado para o slide {ranking.BestIndex}",
+                    ranking.ClampedScores);
+            }
+
+            return new AlignmentDecision(
+                AlignmentAction.Hold,
+                CurrentIndex,
+                CurrentIndex,
+                currentScore >= _options.MinConfidence ? currentScore : ranking.BestClampedScore,
+                $"Aguardando confirmação para pular ao slide {ranking.BestIndex + 1}",
+                ranking.ClampedScores);
+        }
+
+        ClearPendingJump();
         return new AlignmentDecision(
             AlignmentAction.Hold,
             CurrentIndex,
             CurrentIndex,
-            best.Value,
+            ranking.BestClampedScore,
             "Diferença insuficiente para trocar de slide",
+            ranking.ClampedScores);
+    }
+
+    private AlignmentDecision CommitTransition(
+        AlignmentAction action,
+        int targetIndex,
+        double timestampSeconds,
+        double confidence,
+        string reason,
+        IReadOnlyDictionary<int, double>? scores = null)
+    {
+        int previous = CurrentIndex;
+        _recentlyLeftSlideIndex = previous;
+        _recentlyLeftSeconds = timestampSeconds;
+        CurrentIndex = targetIndex;
+        _lastChangeSeconds = timestampSeconds;
+        _window.Clear();
+        ClearPendingJump();
+
+        return new AlignmentDecision(
+            action,
+            previous,
+            CurrentIndex,
+            confidence,
+            reason,
             scores);
     }
 
-    private double ComputeAnticipationScore(string[] windowWords)
+    private void ClearPendingJump()
+    {
+        _pendingJumpTarget = -1;
+        _pendingJumpHits = 0;
+    }
+
+    private bool IsLaggingEchoOfPreviousSlide(string[] incomingTokens)
+    {
+        if (_recentlyLeftSlideIndex < 0 || _recentlyLeftSlideIndex >= _song.Items.Count)
+        {
+            return false;
+        }
+
+        string sample = string.Join(' ', incomingTokens);
+        string prevText = _song.Items[_recentlyLeftSlideIndex].Text;
+        string currText = _song.Items[CurrentIndex].Text;
+
+        if (string.IsNullOrWhiteSpace(prevText))
+        {
+            return false;
+        }
+
+        double prevScore = TextNormalizer.PartialSimilarity(sample, prevText);
+        if (prevScore < 0.72)
+        {
+            return false;
+        }
+
+        double currScore = string.IsNullOrWhiteSpace(currText)
+            ? 0.0
+            : TextNormalizer.PartialSimilarity(sample, currText);
+
+        return currScore < 0.55;
+    }
+
+    private int ComputeWindowOverlap(string[] incomingTokens)
+    {
+        if (_window.Count == 0 || incomingTokens.Length == 0)
+        {
+            return 0;
+        }
+
+        string[] existing = [.. _window];
+        int maxOverlap = Math.Min(existing.Length, incomingTokens.Length);
+
+        // 1. Sobreposição exata (caminho rápido)
+        for (int k = maxOverlap; k >= 1; k--)
+        {
+            bool match = true;
+            for (int i = 0; i < k; i++)
+            {
+                if (!string.Equals(existing[existing.Length - k + i], incomingTokens[i], StringComparison.Ordinal))
+                {
+                    match = false;
+                    break;
+                }
+            }
+
+            if (match)
+            {
+                return k;
+            }
+        }
+
+        // 2. Sobreposição tolerante a 1 variação ortográfica/STT em blocos sobrepostos (>= 2 tokens)
+        for (int k = maxOverlap; k >= 2; k--)
+        {
+            int fuzzyUsed = 0;
+            bool match = true;
+            for (int i = 0; i < k; i++)
+            {
+                string a = existing[existing.Length - k + i];
+                string b = incomingTokens[i];
+                if (string.Equals(a, b, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (fuzzyUsed == 0 && TextNormalizer.TokenFuzzySimilarity(a, b) >= 0.78)
+                {
+                    fuzzyUsed++;
+                    continue;
+                }
+
+                match = false;
+                break;
+            }
+
+            if (match)
+            {
+                return k;
+            }
+        }
+
+        return 0;
+    }
+
+    private double EvaluateCurrentSlideRawScore(string[] windowWords)
+    {
+        string currText = _song.Items[CurrentIndex].Text;
+        if (string.IsNullOrWhiteSpace(currText) || windowWords.Length == 0)
+        {
+            return 0.0;
+        }
+
+        int len = Math.Min(_options.LongRecentWords, windowWords.Length);
+        string sample = string.Join(' ', windowWords[^len..]);
+        return TextNormalizer.PartialSimilarity(sample, currText);
+    }
+
+    private double ComputeTailMatchScore(string[] windowWords, string[] freshTokens, bool requireUniqueInSlide)
     {
         if (!_slideTokens.TryGetValue(CurrentIndex, out string[]? currentTokens)
             || currentTokens.Length == 0
-            || windowWords.Length < 2)
+            || windowWords.Length < 2
+            || freshTokens.Length == 0)
         {
             return 0.0;
         }
 
         int tailLen = Math.Min(_options.TailWords, Math.Min(currentTokens.Length, windowWords.Length));
+
+        // Se a cauda curta (ex.: 3 palavras) se repete em outra linha anterior do MESMO slide,
+        // expande a cauda exigida para distinguir o fim real do slide do fim de uma linha intermediária.
+        if (requireUniqueInSlide && currentTokens.Length > tailLen)
+        {
+            int maxUniqueTail = Math.Min(6, currentTokens.Length);
+            while (tailLen < maxUniqueTail && TailAppearsEarlierInSlide(currentTokens, tailLen))
+            {
+                tailLen++;
+            }
+
+            if (TailAppearsEarlierInSlide(currentTokens, tailLen))
+            {
+                // Slide composto por linhas idênticas repetidas: só avança pela cauda após acumular quase todo o slide
+                // (caso contrário, aguarda o início do próximo slide).
+                if (windowWords.Length < currentTokens.Length - 1)
+                {
+                    return 0.0;
+                }
+            }
+        }
+
+        if (windowWords.Length < tailLen)
+        {
+            return 0.0;
+        }
+
         string slideTail = string.Join(' ', currentTokens[^tailLen..]);
         string spokenTail = string.Join(' ', windowWords[^tailLen..]);
         return TextNormalizer.SimilarityRatio(spokenTail, slideTail);
     }
 
-    private Dictionary<int, double> ScoreSlides(string[] windowWords)
+    /// <summary>
+    /// Avalia conclusão do fim do slide atual tolerando 1 palavra trocada, ausente ou inserida pelo STT
+    /// (ex.: "abrimos o salão" ou "abrimos coração" para "abrimos o coração"), preservando contexto,
+    /// ordem das palavras e unicidade da cauda dentro do próprio slide.
+    /// </summary>
+    private double ComputeFuzzyEndingMatchScore(string[] windowWords, string[] freshTokens, bool requireUniqueInSlide)
+    {
+        if (!_slideTokens.TryGetValue(CurrentIndex, out string[]? currentTokens)
+            || currentTokens.Length < 4
+            || windowWords.Length < 3
+            || freshTokens.Length == 0)
+        {
+            return 0.0;
+        }
+
+        int endSpan = Math.Min(5, currentTokens.Length);
+        if (requireUniqueInSlide && currentTokens.Length > endSpan)
+        {
+            int maxSpan = Math.Min(6, currentTokens.Length);
+            while (endSpan < maxSpan && TailAppearsEarlierInSlide(currentTokens, endSpan))
+            {
+                endSpan++;
+            }
+
+            if (TailAppearsEarlierInSlide(currentTokens, endSpan))
+            {
+                return 0.0;
+            }
+        }
+
+        // Também impede avanço se a cauda curta (3 tokens) se repete antes no slide e a janela atual
+        // não cobre o trecho diferenciador de `endSpan`.
+        if (requireUniqueInSlide && currentTokens.Length > 3 && TailAppearsEarlierInSlide(currentTokens, 3))
+        {
+            int uniqueLen = 4;
+            while (uniqueLen < Math.Min(6, currentTokens.Length) && TailAppearsEarlierInSlide(currentTokens, uniqueLen))
+            {
+                uniqueLen++;
+            }
+
+            if (TailAppearsEarlierInSlide(currentTokens, uniqueLen))
+            {
+                return 0.0;
+            }
+
+            endSpan = Math.Max(endSpan, uniqueLen);
+        }
+
+        ReadOnlySpan<string> targetTail = currentTokens.AsSpan(currentTokens.Length - endSpan, endSpan);
+        double bestScore = 0.0;
+
+        int minWin = Math.Max(3, endSpan - 1);
+        int maxWin = Math.Min(windowWords.Length, endSpan + 1);
+        for (int wLen = minWin; wLen <= maxWin; wLen++)
+        {
+            ReadOnlySpan<string> spoken = windowWords.AsSpan(windowWords.Length - wLen, wLen);
+
+            // Exige que o fim do slide foi realmente alcançado:
+            // (a) última palavra do slide bateu na cauda falada (>= 0.75), OU
+            // (b) penúltima palavra do slide bateu (>= 0.80) seguida por ao menos 1 token falado
+            //     (caso específico em que justamente a última palavra foi confundida pelo STT).
+            string lastTarget = targetTail[^1];
+            string prevTarget = targetTail[^2];
+            bool reachedFinalToken = TextNormalizer.TokenFuzzySimilarity(spoken[^1], lastTarget) >= 0.75
+                || (spoken.Length >= 2 && TextNormalizer.TokenFuzzySimilarity(spoken[^2], lastTarget) >= 0.80);
+
+            bool substitutedFinalToken = !reachedFinalToken
+                && spoken.Length >= 2
+                && TextNormalizer.TokenFuzzySimilarity(spoken[^2], prevTarget) >= 0.80
+                && !string.Equals(spoken[^1], prevTarget, StringComparison.Ordinal);
+
+            if (!reachedFinalToken && !substitutedFinalToken)
+            {
+                continue;
+            }
+
+            // Alinhamento ordenado de tokens sobre o trecho final
+            (double sumSim, int matchedCount, int contentMatched) = AlignTokensOrdered(spoken, targetTail);
+            int minRequiredMatches = Math.Max(3, endSpan - 1);
+            if (matchedCount < minRequiredMatches || contentMatched < 2)
+            {
+                continue;
+            }
+
+            // Garante que o chunk recém-chegado (`freshTokens`) contribui para o trecho final
+            if (!FreshTokensTouchSpan(freshTokens, targetTail))
+            {
+                continue;
+            }
+
+            // Em caso de substituição na última palavra, exige contexto anterior mais forte no próprio slide
+            double score = sumSim / endSpan;
+            if (wLen > endSpan)
+            {
+                score = Math.Max(0.0, score - 0.03);
+            }
+
+            if (substitutedFinalToken && matchedCount < endSpan - 1)
+            {
+                continue;
+            }
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+            }
+        }
+
+        return bestScore;
+    }
+
+    /// <summary>
+    /// Detecta o início do próximo slide (`CurrentIndex + 1`) nos últimos 3-5 tokens da janela,
+    /// mesmo quando ainda existem palavras do slide anterior em `_window` ou houve 1 palavra confundida.
+    /// Exige ao menos 3 tokens alinhados (com &gt;= 2 palavras de conteúdo) e margem clara sobre o slide atual.
+    /// </summary>
+    private double ComputeNextSlideOpeningScore(string[] windowWords, string[] freshTokens, out double currentSlideConflict)
+    {
+        currentSlideConflict = 0.0;
+        int nextIdx = CurrentIndex + 1;
+        if (nextIdx >= _song.Items.Count
+            || !_slideTokens.TryGetValue(nextIdx, out string[]? nextTokens)
+            || nextTokens.Length < 3)
+        {
+            return 0.0;
+        }
+
+        int openLen = Math.Min(5, nextTokens.Length);
+        ReadOnlySpan<string> nextOpening = nextTokens.AsSpan(0, openLen);
+
+        if (!FreshTokensTouchSpan(freshTokens, nextOpening))
+        {
+            return 0.0;
+        }
+
+        string currentText = _song.Items[CurrentIndex].Text;
+        double bestOpening = 0.0;
+        double bestConflict = 1.0;
+
+        int minTail = 3;
+        int maxTail = Math.Min(Math.Min(5, nextTokens.Length + 1), windowWords.Length);
+        for (int len = minTail; len <= maxTail; len++)
+        {
+            ReadOnlySpan<string> spoken = windowWords.AsSpan(windowWords.Length - len, len);
+            int targetPrefixLen = Math.Min(nextTokens.Length, Math.Max(len, 3));
+            ReadOnlySpan<string> targetPrefix = nextTokens.AsSpan(0, targetPrefixLen);
+
+            (double sumSim, int matchedCount, int contentMatched) = AlignTokensOrdered(spoken, targetPrefix);
+            if (matchedCount < 3 || contentMatched < 2)
+            {
+                continue;
+            }
+
+            double openingScore = sumSim / Math.Max(len, Math.Min(targetPrefixLen, len));
+            if (openingScore < _options.NextOpeningAdvanceConfidence)
+            {
+                continue;
+            }
+
+            string spokenStr = string.Join(' ', spoken.ToArray());
+            double conflict = string.IsNullOrWhiteSpace(currentText)
+                ? 0.0
+                : TextNormalizer.PartialSimilarity(spokenStr, currentText);
+
+            if (openingScore > bestOpening)
+            {
+                bestOpening = openingScore;
+                bestConflict = conflict;
+            }
+        }
+
+        currentSlideConflict = bestOpening > 0.0 ? bestConflict : 0.0;
+        return bestOpening;
+    }
+
+    private static bool FreshTokensTouchSpan(string[] freshTokens, ReadOnlySpan<string> targetSpan)
+    {
+        foreach (string fresh in freshTokens)
+        {
+            if (fresh.Length < 4)
+            {
+                continue;
+            }
+
+            for (int j = 0; j < targetSpan.Length; j++)
+            {
+                if (TextNormalizer.TokenFuzzySimilarity(fresh, targetSpan[j]) >= 0.75)
+                {
+                    return true;
+                }
+            }
+        }
+
+        // Fallback se o chunk novo só trouxe palavras curtas (ex.: "ate o fim"): aceita match exato no fim
+        foreach (string fresh in freshTokens)
+        {
+            for (int j = 0; j < targetSpan.Length; j++)
+            {
+                if (string.Equals(fresh, targetSpan[j], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static (double SumSimilarity, int MatchedCount, int ContentMatched) AlignTokensOrdered(
+        ReadOnlySpan<string> queryTokens,
+        ReadOnlySpan<string> targetTokens)
+    {
+        int n = queryTokens.Length;
+        int m = targetTokens.Length;
+        double[,] scoreDp = new double[n + 1, m + 1];
+        int[,] countDp = new int[n + 1, m + 1];
+        int[,] contentDp = new int[n + 1, m + 1];
+
+        for (int i = 1; i <= n; i++)
+        {
+            for (int j = 1; j <= m; j++)
+            {
+                double bestScore = scoreDp[i - 1, j];
+                int bestCount = countDp[i - 1, j];
+                int bestContent = contentDp[i - 1, j];
+
+                if (scoreDp[i, j - 1] > bestScore)
+                {
+                    bestScore = scoreDp[i, j - 1];
+                    bestCount = countDp[i, j - 1];
+                    bestContent = contentDp[i, j - 1];
+                }
+
+                double sim = TextNormalizer.TokenFuzzySimilarity(queryTokens[i - 1], targetTokens[j - 1]);
+                if (sim >= 0.75)
+                {
+                    double diag = scoreDp[i - 1, j - 1] + sim;
+                    if (diag > bestScore)
+                    {
+                        bestScore = diag;
+                        bestCount = countDp[i - 1, j - 1] + 1;
+                        bestContent = contentDp[i - 1, j - 1]
+                            + (Math.Max(queryTokens[i - 1].Length, targetTokens[j - 1].Length) >= 4 ? 1 : 0);
+                    }
+                }
+
+                scoreDp[i, j] = bestScore;
+                countDp[i, j] = bestCount;
+                contentDp[i, j] = bestContent;
+            }
+        }
+
+        return (scoreDp[n, m], countDp[n, m], contentDp[n, m]);
+    }
+
+    private static bool TailAppearsEarlierInSlide(string[] slideTokens, int tailLen)
+    {
+        if (tailLen <= 0 || slideTokens.Length <= tailLen)
+        {
+            return false;
+        }
+
+        string tail = string.Join(' ', slideTokens[^tailLen..]);
+        int lastValidStart = slideTokens.Length - tailLen - 1;
+        for (int start = 0; start <= lastValidStart; start++)
+        {
+            string earlier = string.Join(' ', slideTokens[start..(start + tailLen)]);
+            if (TextNormalizer.SimilarityRatio(earlier, tail) >= 0.88)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private sealed record SlideRanking(
+        int BestIndex,
+        double BestClampedScore,
+        double BestRawScore,
+        double BestLongRawScore,
+        int LongWindowWordCount,
+        double BestRankedScore,
+        double CurrentRankedScore,
+        double NextRankedScore,
+        Dictionary<int, double> ClampedScores,
+        Dictionary<int, double> RawScores,
+        Dictionary<int, double> LongRawScores);
+
+    private SlideRanking ScoreSlides(string[] windowWords)
     {
         int longLen = Math.Min(_options.LongRecentWords, windowWords.Length);
         string longText = string.Join(' ', windowWords[^longLen..]);
@@ -225,14 +882,31 @@ public sealed class SlideTracker
             }
         }
 
-        Dictionary<int, double> scores = new(_song.Items.Count);
+        Dictionary<int, double> clampedScores = new(_song.Items.Count);
+        Dictionary<int, double> rawScores = new(_song.Items.Count);
+        Dictionary<int, double> longRawScores = new(_song.Items.Count);
+        Dictionary<int, double> rankedScores = new(_song.Items.Count);
+
+        int bestIdx = CurrentIndex;
+        double bestRanked = -1.0;
+
         foreach (Slide slide in _song.Items)
         {
-            double baseScore = TextNormalizer.PartialSimilarity(longText, slide.Text);
+            if (string.IsNullOrWhiteSpace(slide.Text))
+            {
+                rawScores[slide.Index] = 0.0;
+                longRawScores[slide.Index] = 0.0;
+                clampedScores[slide.Index] = 0.0;
+                rankedScores[slide.Index] = 0.0;
+                continue;
+            }
+
+            double longScore = TextNormalizer.PartialSimilarity(longText, slide.Text);
+            double baseScore = longScore;
             if (shortText is not null)
             {
                 double shortScore = TextNormalizer.PartialSimilarity(shortText, slide.Text);
-                // Leve desconto de 0.03 na cauda curta para evitar falsos positivos em 3 palavras genéricas
+                // Leve desconto de 0.03 na cauda curta para evitar falsos positivos em 3-4 palavras genéricas
                 baseScore = Math.Max(baseScore, shortScore - 0.03);
             }
 
@@ -244,9 +918,72 @@ public sealed class SlideTracker
                         ? _options.SectionJumpBias
                         : 0.0;
 
-            scores[slide.Index] = Math.Round(Math.Clamp(baseScore + bias, 0.0, 1.0), 4);
+            double ranked = baseScore + bias;
+            longRawScores[slide.Index] = Math.Round(longScore, 4);
+            rawScores[slide.Index] = Math.Round(baseScore, 4);
+            rankedScores[slide.Index] = ranked;
+            clampedScores[slide.Index] = Math.Round(Math.Clamp(ranked, 0.0, 1.0), 4);
+
+            if (bestRanked < 0.0 || IsBetterCandidate(slide.Index, ranked, bestIdx, bestRanked))
+            {
+                bestIdx = slide.Index;
+                bestRanked = ranked;
+            }
         }
 
-        return scores;
+        double currentRanked = rankedScores.GetValueOrDefault(CurrentIndex, 0.0);
+        double nextRanked = CurrentIndex + 1 < _song.Items.Count
+            ? rankedScores.GetValueOrDefault(CurrentIndex + 1, 0.0)
+            : 0.0;
+
+        return new SlideRanking(
+            bestIdx,
+            clampedScores[bestIdx],
+            rawScores[bestIdx],
+            longRawScores[bestIdx],
+            longLen,
+            bestRanked,
+            currentRanked,
+            nextRanked,
+            clampedScores,
+            rawScores,
+            longRawScores);
+    }
+
+    private bool IsBetterCandidate(int candidateIdx, double candidateRanked, int bestIdx, double bestRanked)
+    {
+        const double TieTolerance = 0.015;
+        if (candidateRanked > bestRanked + TieTolerance)
+        {
+            return true;
+        }
+
+        if (bestRanked > candidateRanked + TieTolerance)
+        {
+            return false;
+        }
+
+        // Em empate técnico (ex.: refrões repetidos idênticos nos slides 4, 8 e 13):
+        // prioridade: CurrentIndex -> CurrentIndex + 1 -> slide mais próximo à frente -> mais próximo atrás.
+        return CandidatePriority(candidateIdx) < CandidatePriority(bestIdx);
+    }
+
+    private int CandidatePriority(int index)
+    {
+        if (index == CurrentIndex)
+        {
+            return 0;
+        }
+
+        if (index == CurrentIndex + 1)
+        {
+            return 1;
+        }
+
+        // Em empate entre slides repetidos (ex.: refrões idênticos), prioriza o mais próximo
+        // (ex.: repetir refrão atual em CurrentIndex-1 em vez de pular um verso inteiro);
+        // em distâncias iguais, prioriza o sentido para frente.
+        int distance = Math.Abs(index - CurrentIndex);
+        return 2 + (distance * 2) + (index < CurrentIndex ? 1 : 0);
     }
 }

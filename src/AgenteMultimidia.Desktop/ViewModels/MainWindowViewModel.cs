@@ -2,11 +2,13 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Windows.Input;
+using AgenteMultimidia.Core.Audit;
 using AgenteMultimidia.Core.Bible;
 using AgenteMultimidia.Core.Discovery;
 using AgenteMultimidia.Core.Models;
 using AgenteMultimidia.Core.Orchestration;
 using AgenteMultimidia.Infrastructure.Audio;
+using AgenteMultimidia.Infrastructure.Bible;
 using AgenteMultimidia.Infrastructure.Persistence;
 using AgenteMultimidia.Infrastructure.Projection;
 using AgenteMultimidia.Infrastructure.Stt;
@@ -105,6 +107,140 @@ public sealed class SlideItemViewModel : ObservableObject
     public string BadgeText => !IsCurrent ? string.Empty : (ShadowMode ? "SHADOW" : "NO AR");
 }
 
+public sealed class AuditTimelineItemViewModel : ObservableObject
+{
+    private AuditVerdict _verdict;
+
+    public AuditTimelineItemViewModel(
+        AuditLogEntry entry,
+        AuditVerdict initialVerdict,
+        Action<AuditTimelineItemViewModel, AuditVerdict> onEvaluate)
+    {
+        Entry = entry;
+        _verdict = initialVerdict;
+
+        MarkCorrectCommand = new RelayCommand(() => onEvaluate(this, AuditVerdict.Correct));
+        MarkIncorrectCommand = new RelayCommand(() => onEvaluate(this, AuditVerdict.Incorrect));
+        MarkMissedCommand = new RelayCommand(() => onEvaluate(this, AuditVerdict.Missed));
+        ClearVerdictCommand = new RelayCommand(() => onEvaluate(this, AuditVerdict.Unreviewed));
+    }
+
+    public AuditLogEntry Entry { get; }
+    public string EntryId => Entry.EntryId;
+
+    public string TimestampLabel
+    {
+        get
+        {
+            string localTime = Entry.TimestampUtc.ToLocalTime().ToString("HH:mm:ss");
+            string offset = Entry.SessionSeconds is double s ? $" (+{s:0.0}s)" : string.Empty;
+            string sess = Entry.SessionId.Length >= 4 ? Entry.SessionId[..4] : Entry.SessionId;
+            string corr = !string.IsNullOrWhiteSpace(Entry.CorrelationId)
+                ? $" · #{(Entry.CorrelationId.Length >= 4 ? Entry.CorrelationId[..4] : Entry.CorrelationId)}"
+                : string.Empty;
+            return $"{localTime}{offset} · S:{sess}{corr}";
+        }
+    }
+
+    public string KindBadge => Entry.Kind switch
+    {
+        AuditEventKind.TranscriptChunk => "WHISPER",
+        AuditEventKind.SlideTransition => "SLIDE",
+        AuditEventKind.BibleReference => "BÍBLIA",
+        AuditEventKind.TextVisibility => "F9",
+        AuditEventKind.ModeSwitch => "MODO",
+        AuditEventKind.ControlState => "CONTROLE",
+        _ => Entry.Kind.ToString().ToUpperInvariant()
+    };
+
+    public string KindBadgeColor => Entry.Kind switch
+    {
+        AuditEventKind.TranscriptChunk => "#38BDF8",
+        AuditEventKind.SlideTransition => "#10B981",
+        AuditEventKind.BibleReference => "#A78BFA",
+        AuditEventKind.TextVisibility => "#F59E0B",
+        AuditEventKind.ModeSwitch => "#60A5FA",
+        _ => "#94A3B8"
+    };
+
+    public string OriginLabel => Entry.Origin switch
+    {
+        AuditEventOrigin.Automatic => "Auto",
+        AuditEventOrigin.Manual => "Manual",
+        AuditEventOrigin.RemoteSync => "Remoto",
+        _ => "Sistema"
+    };
+
+    public string ModeLabel => Entry.ExecutionMode == AuditExecutionMode.Shadow ? "SHADOW" : "AO VIVO";
+
+    public string OutcomeLabel => Entry.Outcome switch
+    {
+        AuditActionOutcome.Observed => "Observado",
+        AuditActionOutcome.SimulatedShadow => "Simulado (SHADOW)",
+        AuditActionOutcome.SentUnconfirmed => "Enviado (sem retorno)",
+        AuditActionOutcome.Confirmed => "Confirmado",
+        AuditActionOutcome.BlockedPaused => "Bloqueado (Pausa)",
+        AuditActionOutcome.BlockedGuard => "Bloqueado (Guarda)",
+        AuditActionOutcome.Failed => "Falha",
+        _ => Entry.Outcome.ToString()
+    };
+
+    public string SummaryText => Entry.Kind switch
+    {
+        AuditEventKind.TranscriptChunk =>
+            $"“{(!string.IsNullOrWhiteSpace(Entry.TranscriptDelta) ? Entry.TranscriptDelta : Entry.TranscriptFull ?? string.Empty)}”",
+        AuditEventKind.SlideTransition =>
+            Entry.FromSlideIndex is int f && Entry.ToSlideIndex is int t
+                ? $"Slide {f + 1} → {t + 1} ({Entry.ActionLabel ?? "Slide"}){(string.IsNullOrWhiteSpace(Entry.SongTitle) ? string.Empty : $" · {Entry.SongTitle}")}"
+                : $"{Entry.ActionLabel ?? "Slide"}{(string.IsNullOrWhiteSpace(Entry.SongTitle) ? string.Empty : $" · {Entry.SongTitle}")}",
+        AuditEventKind.BibleReference =>
+            $"{Entry.BibleReference ?? "Sem ref."}{(string.IsNullOrWhiteSpace(Entry.BibleVersion) ? string.Empty : $" ({Entry.BibleVersion})")} · {Entry.ActionLabel ?? "Palavra"}{(string.IsNullOrWhiteSpace(Entry.VoiceCommand) ? string.Empty : $" · “{Entry.VoiceCommand}”")}",
+        _ => Entry.ActionLabel ?? Entry.Phase
+    };
+
+    public string SimilarityText => Entry.SimilarityScore is double s
+        ? $"Sim. algoritmo: {s * 100:0}% (não é taxa de acerto)"
+        : string.Empty;
+
+    public bool HasSimilarity => Entry.SimilarityScore is double s && s > 0;
+    public string DetailText => Entry.Detail ?? string.Empty;
+    public bool HasDetail => !string.IsNullOrWhiteSpace(Entry.Detail);
+
+    public AuditVerdict Verdict
+    {
+        get => _verdict;
+        set
+        {
+            if (SetField(ref _verdict, value))
+            {
+                RaisePropertyChanged(nameof(VerdictLabel));
+                RaisePropertyChanged(nameof(VerdictColor));
+            }
+        }
+    }
+
+    public string VerdictLabel => Verdict switch
+    {
+        AuditVerdict.Correct => "✓ Acerto",
+        AuditVerdict.Incorrect => "✗ Erro",
+        AuditVerdict.Missed => "⊘ Omissão",
+        _ => "Não avaliado"
+    };
+
+    public string VerdictColor => Verdict switch
+    {
+        AuditVerdict.Correct => "#10B981",
+        AuditVerdict.Incorrect => "#EF4444",
+        AuditVerdict.Missed => "#F59E0B",
+        _ => "#64748B"
+    };
+
+    public ICommand MarkCorrectCommand { get; }
+    public ICommand MarkIncorrectCommand { get; }
+    public ICommand MarkMissedCommand { get; }
+    public ICommand ClearVerdictCommand { get; }
+}
+
 public sealed class MainWindowViewModel : ObservableObject
 {
     private const string SundaySongTitle = "Cântico de Demonstração (Fictício)";
@@ -157,15 +293,28 @@ public sealed class MainWindowViewModel : ObservableObject
 
     private const string BiblePrompt =
         "Gênesis, Êxodo, Salmos, Provérbios, Isaías, Jeremias, Mateus, Marcos, Lucas, João, Atos, " +
-        "Romanos, Coríntios, Gálatas, Efésios, Filipenses, Colossenses, Timóteo, Hebreus, Tiago, Pedro, Apocalipse, " +
-        "capítulo, versículo, verso, NVI, ARA, ACF.";
+        "Romanos, Coríntios, Gálatas, Efésios, Filipenses, Colossenses, Timóteo, Hebreus, Tiago, Pedro, Judas, Apocalipse, " +
+        "capítulo, versículo, verso, próximo versículo, versículo anterior, volta um versículo, avança, NVI, ARA, ACF.";
 
-    private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(2.5) };
+    private readonly HttpClient _httpClient = new(new SocketsHttpHandler
+    {
+        UseProxy = false,
+        ConnectTimeout = TimeSpan.FromSeconds(4)
+    })
+    {
+        Timeout = TimeSpan.FromSeconds(5)
+    };
     private readonly HolyricsClient _holyrics;
+    private readonly LocalJsonBibleTextProvider _bibleTextProvider = new();
+    private readonly LocalConsultationBibleProvider _bibleConsultationProvider = new();
+    private readonly BiblePreviewService _biblePreviewService;
     private readonly JsonSettingsStore _settingsStore = new();
+    private readonly JsonlEventAuditStore _auditStore = new();
+    private readonly EventAuditRecorder _auditRecorder;
     private readonly LiveProjectionRunner _runner;
-    private readonly BibleReferenceParser _bibleParser = new();
+    private readonly ServiceModeRouter _modeRouter;
     private readonly NativeWhisperSession _whisperSession = new();
+    private bool _isLoadingSettings;
 
     private CancellationTokenSource? _simCts;
     private CancellationTokenSource? _audioCts;
@@ -199,7 +348,17 @@ public sealed class MainWindowViewModel : ObservableObject
     // Palavra
     private string _bibleInput = "Isaías 55 diz assim...";
     private string _detectedReferenceText = "Nenhum versículo detectado";
+    private string _currentVersePreviewText = "Fale ou analise uma referência (ex.: Romanos 8:28 ou João três dezesseis).";
     private string _nextBibleHint = "Aguardando próxima referência ou versículo seguinte";
+    private string _nextVersePreviewText = "O texto do próximo versículo aparecerá aqui quando houver base verificada.";
+    private string _biblePreviewSourceText = "Preview fiel: aguardando referência";
+    private bool _useConsultationBibleText = true;
+    private bool _hasConsultationPreview;
+    private string _consultationDisclaimerText = string.Empty;
+    private string _consultationCurrentText = string.Empty;
+    private string _consultationNextHeader = string.Empty;
+    private string _consultationNextText = string.Empty;
+    private string _consultationAttributionText = string.Empty;
     private string _bibleContextText = "Memória: vazia";
     private BibleReference? _lastReference;
     private double _bibleClock;
@@ -214,10 +373,28 @@ public sealed class MainWindowViewModel : ObservableObject
     private string _selectedSttProvider = "Whisper.net Local (C# · Offline · US$ 0)";
     private string _setupMessage = string.Empty;
 
+    // Auditoria local & Relatório pós-culto (Setup)
+    private bool _enableAuditLogging;
+    private int _auditLogRetentionDays = 30;
+    private string _activeEventName = string.Empty;
+    private EventLogSummary? _selectedReportEvent;
+    private string _auditReportHeadline = "Nenhum evento selecionado";
+    private string _auditAssertivenessSummary = "Assertividade ainda não avaliada (nenhum evento carregado).";
+    private string _auditSimilaritySummary = "Similaridade média do algoritmo (não é taxa de acerto): —";
+    private string _auditOutcomesSummary = "SHADOW: 0 · Enviado s/ retorno: 0 · Confirmado: 0 · Bloqueado: 0 · Falha: 0";
+    private string _auditReportStatusMessage = "Registro local desativado por padrão. Ative acima para gravar eventos neste computador.";
+
     public MainWindowViewModel()
     {
+        _auditRecorder = new EventAuditRecorder(_auditStore);
+        _activeEventName = _auditRecorder.ActiveEventName;
+
         _holyrics = new HolyricsClient(_httpClient, _holyricsUrl, _holyricsToken, shadowMode: true);
-        _runner = new LiveProjectionRunner(_holyrics);
+        _biblePreviewService = new BiblePreviewService(_bibleTextProvider, _bibleConsultationProvider);
+        // Intencionalmente NÃO passa `_bibleConsultationProvider` para `_runner`:
+        // texto de consulta nunca substitui a versão projetada nem infere limites de capítulo do Holyrics.
+        _runner = new LiveProjectionRunner(_holyrics, bibleTextProvider: _bibleTextProvider);
+        _modeRouter = new ServiceModeRouter(_runner);
 
         HardwareRecommendation hw = HardwareAdvisor.Evaluate();
         HardwareSummary = hw.Summary;
@@ -263,13 +440,16 @@ public sealed class MainWindowViewModel : ObservableObject
             DecisionReason = "Nova letra aplicada. Se o microfone estiver ativo, clique Parar e Escutar novamente para atualizar o prompt.";
         });
 
-        ParseBibleCommand = new RelayCommand(ParseBibleInput);
+        ParseBibleCommand = new RelayCommand(() => _ = ParseBibleInputAsync());
         ProjectBibleCommand = new RelayCommand(() => _ = ProjectLastBibleAsync());
         PrevBibleVerseCommand = new RelayCommand(() => _ = StepBibleVerseAsync(-1));
         NextBibleVerseCommand = new RelayCommand(() => _ = StepBibleVerseAsync(1));
         TestHolyricsCommand = new RelayCommand(() => _ = TestHolyricsAsync());
         SyncHolyricsCommand = new RelayCommand(() => _ = SyncFromHolyricsAsync(showFeedback: true));
         SaveSettingsCommand = new RelayCommand(() => _ = SaveSettingsAsync());
+        StartNewEventCommand = new RelayCommand(() => _ = StartNewEventAsync());
+        RefreshAuditReportCommand = new RelayCommand(() => _ = RefreshAuditEventsAsync());
+        DeleteSelectedEventCommand = new RelayCommand(() => _ = DeleteSelectedEventAsync());
 
         RefreshAudioDevices();
         LoadLyrics(SundaySongTitle, SundayLyrics);
@@ -279,6 +459,8 @@ public sealed class MainWindowViewModel : ObservableObject
     public ObservableCollection<SlideItemViewModel> Slides { get; } = [];
     public ObservableCollection<string> BibleLog { get; } = [];
     public ObservableCollection<string> AudioSources { get; } = [];
+    public ObservableCollection<EventLogSummary> SavedEvents { get; } = [];
+    public ObservableCollection<AuditTimelineItemViewModel> AuditTimeline { get; } = [];
     public IReadOnlyList<string> SongPresets { get; } = [SundaySongTitle, ExampleSongTitle];
     public IReadOnlyList<string> BibleVersions { get; } = ["ARA", "NVI", "ACF", "NTLH", "NVT"];
     public IReadOnlyList<string> Themes { get; } = ["Escuro", "Claro", "Sistema"];
@@ -296,19 +478,56 @@ public sealed class MainWindowViewModel : ObservableObject
         get => _selectedTabIndex;
         set
         {
+            int previous = _selectedTabIndex;
             if (SetField(ref _selectedTabIndex, value))
             {
-                RaisePropertyChanged(nameof(IsWorshipTab));
-                RaisePropertyChanged(nameof(IsSermonTab));
-                RaisePropertyChanged(nameof(IsSetupTab));
-                RaisePropertyChanged(nameof(WorshipTabBg));
-                RaisePropertyChanged(nameof(SermonTabBg));
-                RaisePropertyChanged(nameof(SetupTabBg));
-                RaisePropertyChanged(nameof(WorshipTabFg));
-                RaisePropertyChanged(nameof(SermonTabFg));
-                RaisePropertyChanged(nameof(SetupTabFg));
+                if (value == 0)
+                {
+                    _modeRouter.SetManualPhase(ServicePhase.Worship);
+                    if (previous == 1)
+                    {
+                        _ = _auditRecorder.RecordModeSwitchAsync(
+                            null, "Sermon", "Worship", AuditEventOrigin.Manual, ShadowMode, AuditActionOutcome.Observed, detail: "Aba Louvor selecionada manualmente");
+                    }
+                }
+                else if (value == 1)
+                {
+                    _modeRouter.SetManualPhase(ServicePhase.Sermon);
+                    if (previous == 0)
+                    {
+                        _ = _auditRecorder.RecordModeSwitchAsync(
+                            null, "Worship", "Sermon", AuditEventOrigin.Manual, ShadowMode, AuditActionOutcome.Observed, detail: "Aba Palavra selecionada manualmente");
+                    }
+                }
+                else if (value == 2)
+                {
+                    _ = RefreshAuditEventsAsync();
+                }
+
+                RaiseTabPropertiesChanged();
             }
         }
+    }
+
+    private void ApplyTabSelectionUiOnly(int index)
+    {
+        if (SetField(ref _selectedTabIndex, index, nameof(SelectedTabIndex)))
+        {
+            RaiseTabPropertiesChanged();
+        }
+    }
+
+    private void RaiseTabPropertiesChanged()
+    {
+        RaisePropertyChanged(nameof(IsWorshipTab));
+        RaisePropertyChanged(nameof(IsSermonTab));
+        RaisePropertyChanged(nameof(IsSetupTab));
+        RaisePropertyChanged(nameof(WorshipTabBg));
+        RaisePropertyChanged(nameof(SermonTabBg));
+        RaisePropertyChanged(nameof(SetupTabBg));
+        RaisePropertyChanged(nameof(WorshipTabFg));
+        RaisePropertyChanged(nameof(SermonTabFg));
+        RaisePropertyChanged(nameof(SetupTabFg));
     }
 
     public bool IsWorshipTab => _selectedTabIndex == 0;
@@ -389,6 +608,15 @@ public sealed class MainWindowViewModel : ObservableObject
                 RaisePropertyChanged(nameof(OnAirLabel));
                 RaisePropertyChanged(nameof(OnAirBorderColor));
                 RaisePropertyChanged(nameof(OnAirLabelColor));
+
+                if (!_isLoadingSettings)
+                {
+                    _ = _auditRecorder.RecordControlStateAsync(
+                        value ? "Mode:SHADOW" : "Mode:LIVE",
+                        value,
+                        _modeRouter.CurrentPhase.ToString(),
+                        value ? "Alternado para SHADOW MODE (simulação)" : "Alternado para AO VIVO");
+                }
             }
         }
     }
@@ -459,6 +687,8 @@ public sealed class MainWindowViewModel : ObservableObject
                 else if (value == ExampleSongTitle)
                 {
                     LoadLyrics(ExampleSongTitle, ExampleLyrics);
+        _runner.ResetSessionTiming();
+        _modeRouter.ResetSessionTiming();
                 }
             }
         }
@@ -466,12 +696,48 @@ public sealed class MainWindowViewModel : ObservableObject
 
     public string BibleInput { get => _bibleInput; set => SetField(ref _bibleInput, value); }
     public string DetectedReferenceText { get => _detectedReferenceText; private set => SetField(ref _detectedReferenceText, value); }
+    public string CurrentVersePreviewText { get => _currentVersePreviewText; private set => SetField(ref _currentVersePreviewText, value); }
     public string NextBibleHint { get => _nextBibleHint; private set => SetField(ref _nextBibleHint, value); }
+    public string NextVersePreviewText { get => _nextVersePreviewText; private set => SetField(ref _nextVersePreviewText, value); }
+    public string BiblePreviewSourceText { get => _biblePreviewSourceText; private set => SetField(ref _biblePreviewSourceText, value); }
+    public bool HasConsultationPreview { get => _hasConsultationPreview; private set => SetField(ref _hasConsultationPreview, value); }
+    public string ConsultationDisclaimerText { get => _consultationDisclaimerText; private set => SetField(ref _consultationDisclaimerText, value); }
+    public string ConsultationCurrentText { get => _consultationCurrentText; private set => SetField(ref _consultationCurrentText, value); }
+    public string ConsultationNextHeader { get => _consultationNextHeader; private set => SetField(ref _consultationNextHeader, value); }
+    public string ConsultationNextText { get => _consultationNextText; private set => SetField(ref _consultationNextText, value); }
+    public string ConsultationAttributionText { get => _consultationAttributionText; private set => SetField(ref _consultationAttributionText, value); }
+    public bool UseConsultationBibleText
+    {
+        get => _useConsultationBibleText;
+        set
+        {
+            if (SetField(ref _useConsultationBibleText, value) && _lastReference is not null)
+            {
+                _ = RefreshBiblePreviewAsync(_lastReference);
+            }
+        }
+    }
     public string BibleContextText { get => _bibleContextText; private set => SetField(ref _bibleContextText, value); }
 
-    public string HolyricsUrl { get => _holyricsUrl; set => SetField(ref _holyricsUrl, value); }
-    public string HolyricsToken { get => _holyricsToken; set => SetField(ref _holyricsToken, value); }
-    public string SelectedBibleVersion { get => _selectedBibleVersion; set => SetField(ref _selectedBibleVersion, value); }
+    public string HolyricsUrl { get => _holyricsUrl; set => SetField(ref _holyricsUrl, value ?? string.Empty); }
+    public string HolyricsToken { get => _holyricsToken; set => SetField(ref _holyricsToken, value ?? string.Empty); }
+    public string SelectedBibleVersion
+    {
+        get => _selectedBibleVersion;
+        set
+        {
+            if (SetField(ref _selectedBibleVersion, value) && !string.IsNullOrWhiteSpace(value))
+            {
+                _runner.SetCurrentBibleVersion(value);
+                if (_lastReference is not null)
+                {
+                    _lastReference = _lastReference with { Version = value };
+                    UpdateBibleReferenceHeaders(_lastReference);
+                    _ = RefreshBiblePreviewAsync(_lastReference);
+                }
+            }
+        }
+    }
     public string SelectedTheme
     {
         get => _selectedTheme;
@@ -487,6 +753,84 @@ public sealed class MainWindowViewModel : ObservableObject
     public string MicDeviceFilter { get => _micDeviceFilter; set => SetField(ref _micDeviceFilter, value); }
     public string SelectedSttProvider { get => _selectedSttProvider; set => SetField(ref _selectedSttProvider, value); }
     public string SetupMessage { get => _setupMessage; private set => SetField(ref _setupMessage, value); }
+
+    public bool EnableAuditLogging
+    {
+        get => _enableAuditLogging;
+        set
+        {
+            if (SetField(ref _enableAuditLogging, value))
+            {
+                _auditRecorder.IsEnabled = value;
+                AuditReportStatusMessage = value
+                    ? $"Registro local ativo para “{ActiveEventName}” (somente texto/eventos, sem áudio ou tokens)."
+                    : "Registro local desativado. Os eventos já salvos continuam consultáveis abaixo.";
+                if (!_isLoadingSettings)
+                {
+                    _ = PersistAuditSettingsOnlyAsync();
+                }
+            }
+        }
+    }
+
+    public int AuditLogRetentionDays
+    {
+        get => _auditLogRetentionDays;
+        set
+        {
+            int clamped = Math.Clamp(value, 1, 365);
+            if (SetField(ref _auditLogRetentionDays, clamped))
+            {
+                RaisePropertyChanged(nameof(AuditLogRetentionDaysValue));
+            }
+        }
+    }
+
+    public decimal? AuditLogRetentionDaysValue
+    {
+        get => _auditLogRetentionDays;
+        set
+        {
+            if (value is decimal d)
+            {
+                AuditLogRetentionDays = (int)Math.Round(d);
+            }
+        }
+    }
+
+    public string ActiveEventName
+    {
+        get => _activeEventName;
+        set
+        {
+            string clean = value ?? string.Empty;
+            if (SetField(ref _activeEventName, clean) && !_isLoadingSettings)
+            {
+                _auditRecorder.ConfigureEvent(_auditRecorder.ActiveEventId, clean);
+            }
+        }
+    }
+
+    public string AuditStoragePath => _auditStore.StorageDirectory;
+    public string ActiveEventIdBadge => $"ID: {_auditRecorder.ActiveEventId}";
+
+    public EventLogSummary? SelectedReportEvent
+    {
+        get => _selectedReportEvent;
+        set
+        {
+            if (SetField(ref _selectedReportEvent, value))
+            {
+                _ = LoadSelectedAuditReportAsync();
+            }
+        }
+    }
+
+    public string AuditReportHeadline { get => _auditReportHeadline; private set => SetField(ref _auditReportHeadline, value); }
+    public string AuditAssertivenessSummary { get => _auditAssertivenessSummary; private set => SetField(ref _auditAssertivenessSummary, value); }
+    public string AuditSimilaritySummary { get => _auditSimilaritySummary; private set => SetField(ref _auditSimilaritySummary, value); }
+    public string AuditOutcomesSummary { get => _auditOutcomesSummary; private set => SetField(ref _auditOutcomesSummary, value); }
+    public string AuditReportStatusMessage { get => _auditReportStatusMessage; private set => SetField(ref _auditReportStatusMessage, value); }
 
     public ICommand SelectTabCommand { get; }
     public ICommand ToggleShadowCommand { get; }
@@ -510,6 +854,9 @@ public sealed class MainWindowViewModel : ObservableObject
     public ICommand TestHolyricsCommand { get; }
     public ICommand SyncHolyricsCommand { get; }
     public ICommand SaveSettingsCommand { get; }
+    public ICommand StartNewEventCommand { get; }
+    public ICommand RefreshAuditReportCommand { get; }
+    public ICommand DeleteSelectedEventCommand { get; }
 
     public void Shutdown()
     {
@@ -517,6 +864,7 @@ public sealed class MainWindowViewModel : ObservableObject
         StopHolyricsPolling();
         _simCts?.Cancel();
         _simCts?.Dispose();
+        _biblePreviewService.Dispose();
         _ = _whisperSession.DisposeAsync();
         _httpClient.Dispose();
     }
@@ -549,6 +897,7 @@ public sealed class MainWindowViewModel : ObservableObject
         _activeRawLyrics = rawLyrics;
         Song song = new(Guid.NewGuid().ToString("N")[..8], title, "", formatted);
         _runner.LoadSong(song);
+        _modeRouter.ClearRetainedHolyricsSong();
 
         SongTitle = song.Title;
         Slides.Clear();
@@ -621,6 +970,11 @@ public sealed class MainWindowViewModel : ObservableObject
         {
             EngineStatus = "Whisper.net (C#) · parado";
             DecisionReason = "Captura encerrada.";
+            _ = _auditRecorder.RecordControlStateAsync(
+                $"SessionStop:{mode}",
+                ShadowMode,
+                _modeRouter.CurrentPhase.ToString(),
+                "Captura encerrada pelo operador");
             return;
         }
 
@@ -633,6 +987,15 @@ public sealed class MainWindowViewModel : ObservableObject
         {
             LoadLyrics(SundaySongTitle, SundayLyrics);
         }
+
+        _runner.ResetSessionTiming();
+        _modeRouter.ResetSessionTiming();
+        _auditRecorder.StartNewSession();
+        _ = _auditRecorder.RecordControlStateAsync(
+            $"SessionStart:{mode}",
+            ShadowMode,
+            _modeRouter.CurrentPhase.ToString(),
+            mode == "file" ? "Sessão Replay WAV iniciada" : "Sessão Microfone iniciada");
 
         CancellationTokenSource cts = new();
         _audioCts = cts;
@@ -688,7 +1051,7 @@ public sealed class MainWindowViewModel : ObservableObject
                 {
                     await _whisperSession.RunMicrophoneAsync(
                         preferredDeviceName: preferredDevice,
-                        promptProvider: () => IsSermonTab ? BiblePrompt : _activeRawLyrics,
+                        promptProvider: BuildAdaptivePrompt,
                         onEvent: ev => Dispatcher.UIThread.Post(() => _ = HandleNativeEventAsync(ev, cts)),
                         cancellationToken: ct).ConfigureAwait(false);
                 }
@@ -779,11 +1142,26 @@ public sealed class MainWindowViewModel : ObservableObject
                             DecisionLabel = "F9 OCULTO";
                             ConfidencePercent = 0;
                             DecisionReason = "Momento instrumental detectado — texto ocultado (F9) mantendo o slide.";
+                            _ = _auditRecorder.RecordF9Async(
+                                hidden: true,
+                                ShadowMode,
+                                AuditEventOrigin.Automatic,
+                                succeeded: true,
+                                sessionSeconds: ev.TimestampSeconds,
+                                detail: "Silêncio instrumental prolongado");
                         }
                     }
                     catch (HttpRequestException ex)
                     {
-                        DecisionReason = $"Erro HTTP Holyrics (F9): {ex.Message}";
+                        string safe = HolyricsClient.SanitizeMessage(ex.Message);
+                        DecisionReason = $"Erro HTTP Holyrics (F9): {safe}";
+                        _ = _auditRecorder.RecordF9Async(
+                            hidden: true,
+                            ShadowMode,
+                            AuditEventOrigin.Automatic,
+                            succeeded: false,
+                            sessionSeconds: ev.TimestampSeconds,
+                            detail: safe);
                     }
                 }
 
@@ -797,36 +1175,135 @@ public sealed class MainWindowViewModel : ObservableObject
                 string display = !string.IsNullOrWhiteSpace(ev.FullText) ? ev.FullText : (ev.Text ?? string.Empty);
                 TranscriptLine = $"“{display}”";
 
-                if (IsSermonTab && !string.IsNullOrWhiteSpace(ev.FullText ?? ev.Text))
+                if (string.IsNullOrWhiteSpace(ev.FullText) && string.IsNullOrWhiteSpace(ev.Text))
                 {
-                    ProcessBibleText(ev.FullText ?? ev.Text!, ev.TimestampSeconds);
                     break;
                 }
 
-                if (IsPaused || string.IsNullOrWhiteSpace(ev.Text))
-                {
-                    break;
-                }
+                string correlationId = EventAuditRecorder.NewCorrelationId();
+                string phaseBefore = _modeRouter.CurrentPhase.ToString();
+                _ = _auditRecorder.RecordTranscriptChunkAsync(
+                    correlationId,
+                    phaseBefore,
+                    ev.Text,
+                    ev.FullText,
+                    ev.TimestampSeconds,
+                    ev.LatencyMs,
+                    ShadowMode);
 
                 try
                 {
-                    AlignmentDecision? decision = await _runner.OnTranscriptAsync(
-                        new TranscriptChunk(ev.Text, ev.TimestampSeconds));
-                    if (decision is not null)
+                    ServiceModeRouteResult route = await _modeRouter.ProcessTranscriptAsync(
+                        ev.FullText ?? string.Empty,
+                        ev.Text ?? string.Empty,
+                        ev.TimestampSeconds,
+                        SelectedBibleVersion);
+
+                    if (route.ModeChanged)
                     {
-                        DecisionLabel = decision.Action.ToString().ToUpperInvariant();
-                        ConfidencePercent = Math.Round(decision.Confidence * 100, 0);
-                        DecisionReason = decision.Reason;
-                        IsTextHidden = _runner.IsTextHidden;
-                        if (decision.Action != AlignmentAction.Hold)
+                        AuditActionOutcome modeOutcome = route.ReopenedSongInHolyrics
+                            || (route.TargetPhase == ServicePhase.Sermon && route.BibleResult?.Status == BibleProjectionStatus.ProjectedLive)
+                            ? AuditActionOutcome.SentUnconfirmed
+                            : ShadowMode
+                                ? AuditActionOutcome.SimulatedShadow
+                                : route.RequiresManualSongOpenInHolyrics
+                                    ? AuditActionOutcome.BlockedGuard
+                                    : AuditActionOutcome.Observed;
+
+                        _ = _auditRecorder.RecordModeSwitchAsync(
+                            correlationId,
+                            phaseBefore,
+                            route.TargetPhase.ToString(),
+                            AuditEventOrigin.Automatic,
+                            ShadowMode,
+                            modeOutcome,
+                            ev.TimestampSeconds,
+                            route.Note);
+
+                        if (IsWorshipTab || IsSermonTab)
                         {
-                            UpdateCurrentSlide(decision.TargetIndex);
+                            int targetTab = route.TargetPhase == ServicePhase.Sermon ? 1 : 0;
+                            if (_selectedTabIndex != targetTab)
+                            {
+                                ApplyTabSelectionUiOnly(targetTab);
+                            }
                         }
+                    }
+
+                    if (route.BibleResult is not null)
+                    {
+                        ApplyBibleResultToUi(route.BibleResult, ev.FullText ?? ev.Text ?? string.Empty);
+                        _ = _auditRecorder.RecordBibleResultAsync(
+                            correlationId,
+                            route.BibleResult,
+                            ev.TimestampSeconds,
+                            ShadowMode,
+                            AuditEventOrigin.Automatic);
+                    }
+
+                    if (route.WorshipDecision is not null)
+                    {
+                        DecisionLabel = route.RequiresManualSongOpenInHolyrics
+                            ? "LOUVOR (LOCAL)"
+                            : route.WorshipDecision.Action.ToString().ToUpperInvariant();
+                        ConfidencePercent = Math.Round(route.WorshipDecision.Confidence * 100, 0);
+                        DecisionReason = route.Note ?? route.WorshipDecision.Reason;
+                        IsTextHidden = _runner.IsTextHidden;
+                        if (route.WorshipDecision.Action != AlignmentAction.Hold || route.ModeChanged)
+                        {
+                            UpdateCurrentSlide(route.WorshipDecision.TargetIndex);
+                        }
+
+                        if (route.WorshipDecision.Action != AlignmentAction.Hold
+                            || route.ReopenedSongInHolyrics
+                            || route.ReopenSimulatedInShadow
+                            || route.RequiresManualSongOpenInHolyrics)
+                        {
+                            _ = _auditRecorder.RecordWorshipDecisionAsync(
+                                correlationId,
+                                route.WorshipDecision,
+                                SongTitle,
+                                ev.TimestampSeconds,
+                                ShadowMode,
+                                AuditEventOrigin.Automatic,
+                                route.RequiresManualSongOpenInHolyrics,
+                                route.ReopenedSongInHolyrics,
+                                route.ReopenSimulatedInShadow,
+                                route.Note);
+                        }
+                    }
+                    else if (!string.IsNullOrWhiteSpace(route.Note))
+                    {
+                        DecisionReason = route.Note;
                     }
                 }
                 catch (HttpRequestException ex)
                 {
-                    DecisionReason = $"Erro HTTP Holyrics: {ex.Message}";
+                    string safe = HolyricsClient.SanitizeMessage(ex.Message);
+                    bool inSermon = _modeRouter.CurrentPhase == ServicePhase.Sermon;
+                    _ = _auditRecorder.RecordFailureAsync(
+                        correlationId,
+                        inSermon ? AuditEventKind.BibleReference : AuditEventKind.SlideTransition,
+                        AuditEventOrigin.Automatic,
+                        _modeRouter.CurrentPhase.ToString(),
+                        ShadowMode,
+                        inSermon ? "BibleSend" : "WorshipSend",
+                        safe,
+                        ev.TimestampSeconds);
+
+                    if (inSermon)
+                    {
+                        if (IsWorshipTab)
+                        {
+                            ApplyTabSelectionUiOnly(1);
+                        }
+
+                        BibleLog.Insert(0, $"Erro Holyrics (Palavra): {safe}");
+                    }
+                    else
+                    {
+                        DecisionReason = $"Erro HTTP Holyrics: {safe}";
+                    }
                 }
 
                 break;
@@ -839,35 +1316,44 @@ public sealed class MainWindowViewModel : ObservableObject
         {
             _runner.Resume(_currentSlideIndex);
             IsPaused = false;
+            _modeRouter.NotifyPauseStateChanged();
             DecisionLabel = "HOLD";
             DecisionReason = "Automação retomada com janela limpa.";
+            _ = _auditRecorder.RecordControlStateAsync("Pause:Off", ShadowMode, _modeRouter.CurrentPhase.ToString(), "Automação retomada");
         }
         else
         {
             _simCts?.Cancel();
             _runner.Pause();
             IsPaused = true;
+            _modeRouter.NotifyPauseStateChanged();
             DecisionLabel = "PAUSED";
             ConfidencePercent = 0;
             DecisionReason = "Kill-switch ativo: nenhum comando é enviado ao Holyrics.";
+            _ = _auditRecorder.RecordControlStateAsync("Pause:On", ShadowMode, _modeRouter.CurrentPhase.ToString(), "Kill-switch ativado");
         }
     }
 
     private async Task ToggleHideTextAsync()
     {
         bool next = !IsTextHidden;
-        IsTextHidden = next;
-        DecisionLabel = next ? "F9 OCULTO" : "VISÍVEL";
-        DecisionReason = next
-            ? "Texto ocultado manualmente (F9) sem sair do slide atual."
-            : "Texto reexibido (F9).";
         try
         {
             await _runner.SetTextHiddenAsync(next);
+            IsTextHidden = _runner.IsTextHidden;
+            DecisionLabel = IsTextHidden ? "F9 OCULTO" : "VISÍVEL";
+            DecisionReason = IsTextHidden
+                ? "Texto ocultado manualmente (F9) sem sair do slide atual."
+                : "Texto reexibido (F9).";
+            _ = _auditRecorder.RecordF9Async(IsTextHidden, ShadowMode, AuditEventOrigin.Manual, succeeded: true, detail: DecisionReason);
         }
         catch (HttpRequestException ex)
         {
-            DecisionReason = $"Erro HTTP Holyrics (F9): {ex.Message}";
+            string safe = HolyricsClient.SanitizeMessage(ex.Message);
+            IsTextHidden = _runner.IsTextHidden;
+            DecisionLabel = "ERRO";
+            DecisionReason = $"Erro HTTP Holyrics (F9): {safe}";
+            _ = _auditRecorder.RecordF9Async(next, ShadowMode, AuditEventOrigin.Manual, succeeded: false, detail: safe);
         }
     }
 
@@ -878,19 +1364,30 @@ public sealed class MainWindowViewModel : ObservableObject
             return;
         }
 
+        int previous = _currentSlideIndex;
         int clamped = Math.Clamp(index, 0, Slides.Count - 1);
-        UpdateCurrentSlide(clamped);
-        IsTextHidden = false;
-        DecisionLabel = "MANUAL";
-        ConfidencePercent = 100;
-        DecisionReason = $"Slide {clamped + 1} selecionado manualmente.";
         try
         {
             await _runner.SyncManualSlideAsync(clamped);
+            UpdateCurrentSlide(clamped);
+            IsTextHidden = _runner.IsTextHidden;
+            DecisionLabel = "MANUAL";
+            ConfidencePercent = 100;
+            DecisionReason = $"Slide {clamped + 1} selecionado manualmente.";
+            _ = _auditRecorder.RecordManualSlideAsync(SongTitle, previous, clamped, ShadowMode, succeeded: true, detail: DecisionReason);
         }
         catch (HttpRequestException ex)
         {
-            DecisionReason = $"Erro ao enviar ao Holyrics: {ex.Message}";
+            string safe = HolyricsClient.SanitizeMessage(ex.Message);
+            if (_runner.Tracker is not null)
+            {
+                UpdateCurrentSlide(_runner.Tracker.CurrentIndex);
+            }
+
+            IsTextHidden = _runner.IsTextHidden;
+            DecisionLabel = "ERRO";
+            DecisionReason = $"Erro ao enviar ao Holyrics: {safe}";
+            _ = _auditRecorder.RecordManualSlideAsync(SongTitle, previous, clamped, ShadowMode, succeeded: false, detail: safe);
         }
     }
 
@@ -916,6 +1413,8 @@ public sealed class MainWindowViewModel : ObservableObject
         CancellationToken ct = _simCts.Token;
 
         LoadLyrics(ExampleSongTitle, ExampleLyrics);
+        _runner.ResetSessionTiming();
+        _modeRouter.ResetSessionTiming();
         (double Ts, string Text)[] steps =
         [
             (0.0, "na calma desta manha ergamos nossa cancao"),
@@ -954,30 +1453,146 @@ public sealed class MainWindowViewModel : ObservableObject
         }
     }
 
-    private void ParseBibleInput()
+    private string BuildAdaptivePrompt()
     {
-        _bibleClock += 10.0;
-        ProcessBibleText(BibleInput, _bibleClock);
+        // Combina termos do modo ativo com termos-chave do modo secundário para o Whisper reconhecer
+        // tanto referências bíblicas quanto a letra carregada independentemente da aba selecionada.
+        return IsSermonTab
+            ? $"{BiblePrompt} {_activeRawLyrics}"
+            : $"{_activeRawLyrics} {BiblePrompt}";
     }
 
-    private void ProcessBibleText(string text, double timestampSeconds)
+    private Task ParseBibleInputAsync()
     {
-        BibleReference? reference = _bibleParser.Parse(text, timestampSeconds);
-        BibleContextText = _bibleParser.LastBook is not null
-            ? $"Memória ativa: {_bibleParser.LastBook} {_bibleParser.LastChapter}"
+        _bibleClock += 10.0;
+        return ProcessBibleTextAsync(BibleInput, _bibleClock, autoProject: false);
+    }
+
+    private async Task ProcessBibleTextAsync(string text, double timestampSeconds, bool autoProject)
+    {
+        try
+        {
+            BibleProjectionResult result = await _runner.OnBibleTranscriptAsync(
+                text,
+                timestampSeconds,
+                SelectedBibleVersion,
+                autoProject);
+
+            ApplyBibleResultToUi(result, text);
+        }
+        catch (HttpRequestException ex)
+        {
+            BibleLog.Insert(0, $"Erro Holyrics (Palavra): {HolyricsClient.SanitizeMessage(ex.Message)}");
+        }
+    }
+
+    private void ApplyBibleResultToUi(BibleProjectionResult result, string rawText)
+    {
+        BibleContextText = result.ContextBook is not null
+            ? (result.ContextChapter is int ch
+                ? $"Memória ativa: {result.ContextBook} {ch}"
+                : $"Memória ativa: {result.ContextBook} (aguardando capítulo)")
             : "Memória: vazia";
 
-        if (reference is null)
+        if (result.Status is BibleProjectionStatus.BoundaryReached or BibleProjectionStatus.ChapterLimitUnknown)
         {
-            BibleLog.Insert(0, $"Ignorado: “{text}”");
+            if (!string.IsNullOrWhiteSpace(result.Note))
+            {
+                BibleLog.Insert(0, result.Note);
+            }
+
             return;
         }
 
-        _lastReference = reference with { Version = SelectedBibleVersion };
+        if (result.Reference is null)
+        {
+            if (result.ContextBook is not null && result.ContextChapter is null)
+            {
+                BibleLog.Insert(0, $"Livro em memória: {result.ContextBook} — aguardando capítulo/versículo.");
+            }
+            else
+            {
+                BibleLog.Insert(0, $"Ignorado: “{rawText}”");
+            }
+
+            return;
+        }
+
+        _lastReference = result.Reference;
+        UpdateBibleReferenceHeaders(_lastReference);
+        _ = RefreshBiblePreviewAsync(_lastReference);
+
+        string implicitSuffix = _lastReference.IsImplicitVerseOne ? " (capítulo sem versículo → v.1)" : string.Empty;
+        string navPrefix = result.NavigationCommand is not null ? $"[{result.NavigationCommand.MatchedPhrase}] " : string.Empty;
+
+        switch (result.Status)
+        {
+            case BibleProjectionStatus.ProjectedLive:
+                BibleLog.Insert(0, $"{navPrefix}Projetado automaticamente no Holyrics: {DetectedReferenceText}{implicitSuffix}");
+                break;
+            case BibleProjectionStatus.SimulatedShadow:
+                BibleLog.Insert(0, $"{navPrefix}[SHADOW] Projetaria automaticamente: {DetectedReferenceText}{implicitSuffix}");
+                break;
+            case BibleProjectionStatus.DetectedPaused:
+                BibleLog.Insert(0, $"{navPrefix}Detectado (IA pausada — não projetado): {DetectedReferenceText}");
+                break;
+            case BibleProjectionStatus.DuplicateSuppressed:
+                break;
+            default:
+                BibleLog.Insert(0, $"{navPrefix}Detectado: {DetectedReferenceText}{implicitSuffix}");
+                break;
+        }
+    }
+
+    private void UpdateBibleReferenceHeaders(BibleReference reference)
+    {
         string tag = reference.ResolvedFromContext ? " (via memória)" : string.Empty;
-        DetectedReferenceText = $"{_lastReference.Formatted} · {_lastReference.Version}{tag}";
-        NextBibleHint = $"{_lastReference.Book} {_lastReference.Chapter}:{(_lastReference.VerseEnd ?? _lastReference.VerseStart) + 1} · {_lastReference.Version}";
-        BibleLog.Insert(0, $"Detectado: {DetectedReferenceText}");
+        DetectedReferenceText = $"{reference.Formatted} · {reference.Version}{tag}";
+        NextBibleHint = $"Próximo versículo ({reference.Book} {reference.Chapter} · {reference.Version})";
+    }
+
+    private async Task RefreshBiblePreviewAsync(BibleReference reference)
+    {
+        CurrentVersePreviewText = $"Verificando preview fiel ({reference.Formatted} · {reference.Version})...";
+        NextVersePreviewText = "Verificando próximo versículo...";
+        HasConsultationPreview = false;
+
+        BiblePreviewSnapshot snapshot = await _biblePreviewService.LoadPreviewAsync(
+            reference,
+            includeConsultationText: UseConsultationBibleText);
+        if (snapshot.IsStale)
+        {
+            return;
+        }
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            CurrentVersePreviewText = snapshot.Current.BodyText;
+            NextBibleHint = snapshot.Next.Header;
+            NextVersePreviewText = snapshot.Next.BodyText;
+            BiblePreviewSourceText = snapshot.Current.Status == BiblePreviewSlotStatus.Available
+                ? $"Preview fiel verificado ({reference.Version}): {snapshot.Current.SourceName}"
+                : $"Preview fiel da projeção ({reference.Version}): indisponível";
+
+            if (snapshot.Consultation is BibleConsultationSnapshot consult)
+            {
+                HasConsultationPreview = true;
+                ConsultationDisclaimerText = consult.Disclaimer;
+                ConsultationCurrentText = consult.CurrentText ?? string.Empty;
+                ConsultationNextHeader = consult.NextHeader ?? string.Empty;
+                ConsultationNextText = consult.NextText ?? string.Empty;
+                ConsultationAttributionText = consult.Attribution;
+            }
+            else
+            {
+                HasConsultationPreview = false;
+                ConsultationDisclaimerText = string.Empty;
+                ConsultationCurrentText = string.Empty;
+                ConsultationNextHeader = string.Empty;
+                ConsultationNextText = string.Empty;
+                ConsultationAttributionText = string.Empty;
+            }
+        });
     }
 
     private async Task StepBibleVerseAsync(int delta)
@@ -987,11 +1602,57 @@ public sealed class MainWindowViewModel : ObservableObject
             return;
         }
 
-        int nextVerse = Math.Max(1, _lastReference.VerseStart + delta);
-        _lastReference = _lastReference with { VerseStart = nextVerse, VerseEnd = null, Version = SelectedBibleVersion };
-        DetectedReferenceText = $"{_lastReference.Formatted} · {_lastReference.Version}";
-        NextBibleHint = $"{_lastReference.Book} {_lastReference.Chapter}:{nextVerse + 1} · {_lastReference.Version}";
-        await ProjectLastBibleAsync();
+        try
+        {
+            // Garante sincronia caso a referência tenha sido analisada antes de projetar
+            if (_runner.CurrentBibleReference is null)
+            {
+                _runner.RecordManualBibleProjection(_lastReference with { Version = SelectedBibleVersion });
+            }
+
+            BibleProjectionResult res = await _runner.StepBibleVerseAsync(delta, SelectedBibleVersion);
+            _ = _auditRecorder.RecordBibleResultAsync(null, res, null, ShadowMode, AuditEventOrigin.Manual);
+
+            if (res.Status is BibleProjectionStatus.BoundaryReached or BibleProjectionStatus.ChapterLimitUnknown)
+            {
+                if (!string.IsNullOrWhiteSpace(res.Note))
+                {
+                    BibleLog.Insert(0, res.Note);
+                }
+
+                return;
+            }
+
+            if (res.Reference is not null)
+            {
+                _lastReference = res.Reference;
+                UpdateBibleReferenceHeaders(res.Reference);
+                _ = RefreshBiblePreviewAsync(res.Reference);
+                if (!ShadowMode && res.Status == BibleProjectionStatus.ProjectedLive)
+                {
+                    _modeRouter.MarkManualBibleProjectedLive(res.Reference);
+                }
+
+                BibleLog.Insert(0, ShadowMode
+                    ? $"[SHADOW] Projetaria {res.Reference.Formatted} · {res.Reference.Version}"
+                    : $"Projetado no Holyrics: {res.Reference.Formatted} · {res.Reference.Version}");
+            }
+        }
+        catch (HttpRequestException ex)
+        {
+            string safe = HolyricsClient.SanitizeMessage(ex.Message);
+            BibleLog.Insert(0, $"Erro Holyrics: {safe}");
+            _ = _auditRecorder.RecordFailureAsync(
+                null,
+                AuditEventKind.BibleReference,
+                AuditEventOrigin.Manual,
+                "Sermon",
+                ShadowMode,
+                delta > 0 ? "ManualNextVerse" : "ManualPrevVerse",
+                safe,
+                bibleRef: _lastReference?.Formatted,
+                bibleVersion: SelectedBibleVersion);
+        }
     }
 
     private static void ApplyTheme(string themeName)
@@ -1016,36 +1677,86 @@ public sealed class MainWindowViewModel : ObservableObject
             return;
         }
 
+        BibleReference target = _lastReference with { Version = SelectedBibleVersion };
+        _lastReference = target;
+        UpdateBibleReferenceHeaders(target);
+        _ = RefreshBiblePreviewAsync(target);
+
         try
         {
-            await _holyrics.ShowVerseAsync(_lastReference);
+            await _holyrics.ShowVerseAsync(target);
+            _runner.RecordManualBibleProjection(target);
+            if (!ShadowMode)
+            {
+                _modeRouter.MarkManualBibleProjectedLive(target);
+            }
+
             BibleLog.Insert(0, ShadowMode
-                ? $"[SHADOW] Projetaria {_lastReference.Formatted}"
-                : $"Projetado no Holyrics: {_lastReference.Formatted}");
+                ? $"[SHADOW] Projetaria {target.Formatted} · {target.Version}"
+                : $"Projetado no Holyrics: {target.Formatted} · {target.Version}");
+
+            _ = _auditRecorder.RecordBibleResultAsync(
+                null,
+                new BibleProjectionResult(
+                    ShadowMode ? BibleProjectionStatus.SimulatedShadow : BibleProjectionStatus.ProjectedLive,
+                    target,
+                    target.Book,
+                    target.Chapter,
+                    Note: "Projeção manual do versículo"),
+                null,
+                ShadowMode,
+                AuditEventOrigin.Manual);
         }
         catch (HttpRequestException ex)
         {
-            BibleLog.Insert(0, $"Erro Holyrics: {ex.Message}");
+            string safe = HolyricsClient.SanitizeMessage(ex.Message);
+            BibleLog.Insert(0, $"Erro Holyrics: {safe}");
+            _ = _auditRecorder.RecordFailureAsync(
+                null,
+                AuditEventKind.BibleReference,
+                AuditEventOrigin.Manual,
+                "Sermon",
+                ShadowMode,
+                "ManualProjectVerse",
+                safe,
+                bibleRef: target.Formatted,
+                bibleVersion: target.Version);
         }
     }
 
     private async Task TestHolyricsAsync()
     {
-        _holyrics.Configure(HolyricsUrl, HolyricsToken);
         ConnectionStatus = "Testando...";
-        bool ok = await _holyrics.TestConnectionAsync();
-        _isHolyricsConnected = ok;
-        ConnectionStatus = ok ? "Conectado ✓" : "Falha na conexão";
-        if (ok)
+        SetupMessage = "Testando conexão com o Holyrics API Server...";
+        try
         {
-            SetupMessage = "Conexão com o Holyrics API Server confirmada! Sincronização automática ativada.";
-            StartHolyricsPolling();
-            await SyncFromHolyricsAsync(showFeedback: false);
+            _holyrics.Configure(HolyricsUrl, HolyricsToken);
+            HolyricsConnectionResult result = await _holyrics.TestConnectionDetailedAsync();
+            _isHolyricsConnected = result.Success;
+            ConnectionStatus = result.Success
+                ? "Conectado ✓"
+                : result.StatusCode is int code ? $"Falha (HTTP {code})" : "Falha na conexão";
+
+            if (result.Success)
+            {
+                SetupMessage = $"{result.Summary} Sincronização automática ativada.";
+                StartHolyricsPolling();
+                await SyncFromHolyricsAsync(showFeedback: false);
+            }
+            else
+            {
+                StopHolyricsPolling();
+                SetupMessage = string.IsNullOrWhiteSpace(result.DiagnosticDetail)
+                    ? result.Summary
+                    : $"{result.Summary} {result.DiagnosticDetail}";
+            }
         }
-        else
+        catch (Exception ex)
         {
+            _isHolyricsConnected = false;
             StopHolyricsPolling();
-            SetupMessage = "Não foi possível conectar. Confira IP, porta, token e firewall do PC Windows.";
+            ConnectionStatus = "Falha na conexão";
+            SetupMessage = $"Erro inesperado ao testar conexão: {HolyricsClient.SanitizeMessage(ex.Message)}";
         }
     }
 
@@ -1100,7 +1811,8 @@ public sealed class MainWindowViewModel : ObservableObject
         _holyrics.Configure(HolyricsUrl, HolyricsToken);
         try
         {
-            HolyricsPresentationInfo? info = await _holyrics.GetCurrentPresentationAsync().ConfigureAwait(false);
+            long pollEpoch = _modeRouter.CaptureRemoteSyncEpoch();
+            HolyricsPresentationInfo? info = await _holyrics.GetCurrentPresentationAsync(includeSlides: true).ConfigureAwait(false);
             if (info is null)
             {
                 if (showFeedback)
@@ -1112,10 +1824,48 @@ public sealed class MainWindowViewModel : ObservableObject
                 return;
             }
 
+            // Se o Holyrics estiver exibindo Bíblia, notifica o roteador com epoch (edge-triggered, não desfaz Louvor repetidamente)
+            if (string.Equals(info.Type, "BIBLE", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(info.Type, "VERSE", StringComparison.OrdinalIgnoreCase))
+            {
+                string bibleRemoteKey = $"{info.Id ?? string.Empty}|{info.Title ?? string.Empty}|{info.SlideIndex}";
+                Dispatcher.UIThread.Post(() =>
+                {
+                    _isHolyricsConnected = true;
+                    ConnectionStatus = "Conectado ✓";
+                    bool switched = _modeRouter.NotifyRemotePresentation(info.Type, bibleRemoteKey, pollEpoch);
+                    if (switched)
+                    {
+                        _ = _auditRecorder.RecordModeSwitchAsync(
+                            null, "Worship", "Sermon", AuditEventOrigin.RemoteSync, ShadowMode, AuditActionOutcome.Confirmed,
+                            detail: $"Holyrics exibindo Bíblia ({info.Title ?? info.Type})");
+                        if (IsWorshipTab)
+                        {
+                            ApplyTabSelectionUiOnly(1);
+                        }
+                    }
+                    else if (showFeedback)
+                    {
+                        DecisionReason = $"Apresentação ativa no Holyrics é bíblica ({info.Title ?? info.Type}).";
+                    }
+                });
+                return;
+            }
+
             Song? song = info.InlineSong;
             if (song is null && !string.IsNullOrWhiteSpace(info.Id))
             {
-                song = await _holyrics.GetSongAsync(info.Id).ConfigureAwait(false);
+                try
+                {
+                    song = await _holyrics.GetSongAsync(info.Id).ConfigureAwait(false);
+                }
+                catch (HttpRequestException ex) when (showFeedback)
+                {
+                    string safe = HolyricsClient.SanitizeMessage(ex.Message);
+                    Dispatcher.UIThread.Post(() =>
+                        DecisionReason = $"Apresentação ativa detectada, mas o fallback GetSong falhou ({safe}). Confira a permissão GetSong no token.");
+                    return;
+                }
             }
 
             if (song is null || song.Items.Count == 0)
@@ -1123,24 +1873,40 @@ public sealed class MainWindowViewModel : ObservableObject
                 if (showFeedback)
                 {
                     Dispatcher.UIThread.Post(() =>
-                        DecisionReason = $"Apresentação ativa no Holyrics ({info.Title ?? info.Type ?? "sem letra"}) sem slides de música.");
+                        DecisionReason = $"Apresentação ativa no Holyrics ({info.Title ?? info.Type ?? "sem letra"}) sem slides de texto disponíveis.");
                 }
 
                 return;
             }
 
-            bool isNewSong = !string.Equals(_lastSyncedHolyricsSongId, song.Id, StringComparison.Ordinal);
-            _lastSyncedHolyricsSongId = song.Id;
+            string slidesSignature = string.Join("\u001F", song.Items.Select(s => $"{s.Index}:{s.Section}:{s.Text}"));
+            string songFingerprint = $"{song.Id}|{song.Title}|{song.Items.Count}|{slidesSignature}";
+            bool isNewSong = !string.Equals(_lastSyncedHolyricsSongId, songFingerprint, StringComparison.Ordinal);
+            _lastSyncedHolyricsSongId = songFingerprint;
 
             Dispatcher.UIThread.Post(() =>
             {
                 _isHolyricsConnected = true;
                 ConnectionStatus = "Conectado ✓";
+                bool switched = _modeRouter.NotifyRemotePresentation(info.Type ?? "song", songFingerprint, pollEpoch);
+                if (switched)
+                {
+                    _ = _auditRecorder.RecordModeSwitchAsync(
+                        null, "Sermon", "Worship", AuditEventOrigin.RemoteSync, ShadowMode, AuditActionOutcome.Confirmed,
+                        detail: $"Holyrics exibindo música ({song.Title})");
+                    if (IsSermonTab)
+                    {
+                        ApplyTabSelectionUiOnly(0);
+                    }
+                }
+
+                int idx = info.SlideIndex is int si ? Math.Clamp(si, 0, song.Items.Count - 1) : 0;
 
                 if (isNewSong || showFeedback)
                 {
-                    _activeRawLyrics = string.Join("\n\n", song.Items.Select(s => s.Text));
-                    _runner.LoadSong(song);
+                    _activeRawLyrics = string.Join("\n\n", song.Items.Where(s => !string.IsNullOrWhiteSpace(s.Text)).Select(s => s.Text));
+                    _runner.LoadSong(song, startIndex: idx);
+                    _modeRouter.RetainLoadedHolyricsSong(info.Id, song, info.HasSlideNumberGaps);
                     SongTitle = $"{song.Title} (Holyrics)";
                     Slides.Clear();
                     foreach (Slide s in song.Items)
@@ -1148,52 +1914,295 @@ public sealed class MainWindowViewModel : ObservableObject
                         Slides.Add(new SlideItemViewModel(s) { ShadowMode = ShadowMode });
                     }
 
-                    int idx = info.SlideIndex is int si ? Math.Clamp(si, 0, song.Items.Count - 1) : 0;
                     UpdateCurrentSlide(idx);
-                    DecisionReason = $"Música sincronizada do Holyrics: {song.Title} ({song.Items.Count} slides).";
+                    DecisionReason = $"Música sincronizada do Holyrics: {song.Title} ({song.Items.Count} slides · slide {idx + 1}).";
+                }
+                else if (info.SlideIndex is int remoteIdx && !IsMicActive && remoteIdx != _currentSlideIndex)
+                {
+                    int clamped = Math.Clamp(remoteIdx, 0, Slides.Count - 1);
+                    _runner.Tracker?.SetCurrentIndex(clamped);
+                    _runner.Tracker?.ResetWindow();
+                    UpdateCurrentSlide(clamped);
                 }
             });
         }
         catch (Exception ex) when (showFeedback)
         {
+            string safe = HolyricsClient.SanitizeMessage(ex.Message);
             Dispatcher.UIThread.Post(() =>
-                DecisionReason = $"Não foi possível sincronizar do Holyrics: {ex.Message}");
+                DecisionReason = $"Não foi possível sincronizar do Holyrics: {safe}");
         }
     }
 
     private async Task LoadSettingsAsync()
     {
-        AppSettings settings = await _settingsStore.LoadAsync();
-        HolyricsUrl = settings.HolyricsBaseUrl;
-        HolyricsToken = settings.HolyricsToken;
-        SelectedBibleVersion = settings.DefaultBibleVersion;
-        if (!string.IsNullOrWhiteSpace(settings.AudioDeviceName) && AudioSources.Contains(settings.AudioDeviceName))
+        _isLoadingSettings = true;
+        try
         {
-            SelectedAudioSource = settings.AudioDeviceName;
+            AppSettings settings = await _settingsStore.LoadAsync();
+            HolyricsUrl = settings.HolyricsBaseUrl;
+            HolyricsToken = settings.HolyricsToken;
+            SelectedBibleVersion = settings.DefaultBibleVersion;
+            if (!string.IsNullOrWhiteSpace(settings.AudioDeviceName) && AudioSources.Contains(settings.AudioDeviceName))
+            {
+                SelectedAudioSource = settings.AudioDeviceName;
+            }
+
+            ShadowMode = settings.StartInShadowMode;
+            if (!string.IsNullOrWhiteSpace(settings.Theme) && Themes.Contains(settings.Theme))
+            {
+                SelectedTheme = settings.Theme;
+            }
+
+            AuditLogRetentionDays = settings.AuditLogRetentionDays;
+            if (!string.IsNullOrWhiteSpace(settings.ActiveEventId) || !string.IsNullOrWhiteSpace(settings.ActiveEventName))
+            {
+                _auditRecorder.ConfigureEvent(settings.ActiveEventId, settings.ActiveEventName);
+            }
+
+            ActiveEventName = _auditRecorder.ActiveEventName;
+            RaisePropertyChanged(nameof(ActiveEventIdBadge));
+            EnableAuditLogging = settings.EnableAuditLogging;
+
+            _holyrics.Configure(HolyricsUrl, HolyricsToken);
+        }
+        finally
+        {
+            _isLoadingSettings = false;
         }
 
-        ShadowMode = settings.StartInShadowMode;
-        if (!string.IsNullOrWhiteSpace(settings.Theme) && Themes.Contains(settings.Theme))
+        try
         {
-            SelectedTheme = settings.Theme;
-        }
+            int pruned = await _auditStore.PruneExpiredEventsAsync(AuditLogRetentionDays);
+            if (pruned > 0)
+            {
+                AuditReportStatusMessage = $"{pruned} evento(s) expirado(s) removido(s) pela retenção ({AuditLogRetentionDays} dias).";
+            }
 
-        _holyrics.Configure(HolyricsUrl, HolyricsToken);
+            await RefreshAuditEventsAsync();
+        }
+        catch (Exception ex)
+        {
+            AuditReportStatusMessage = $"Aviso ao carregar logs locais: {ex.Message}";
+        }
     }
 
     private async Task SaveSettingsAsync()
     {
+        string normalizedUrl = HolyricsClient.NormalizeBaseUrl(HolyricsUrl);
+        string cleanToken = (HolyricsToken ?? string.Empty).Trim();
+        _auditRecorder.ConfigureEvent(_auditRecorder.ActiveEventId, ActiveEventName);
         AppSettings settings = new()
         {
-            HolyricsBaseUrl = HolyricsUrl.Trim(),
-            HolyricsToken = HolyricsToken.Trim(),
+            HolyricsBaseUrl = string.IsNullOrWhiteSpace(normalizedUrl) ? (HolyricsUrl ?? string.Empty).Trim() : normalizedUrl,
+            HolyricsToken = cleanToken,
             DefaultBibleVersion = SelectedBibleVersion,
             AudioDeviceName = SelectedAudioSource,
             StartInShadowMode = ShadowMode,
-            Theme = SelectedTheme
+            Theme = SelectedTheme,
+            EnableAuditLogging = EnableAuditLogging,
+            AuditLogRetentionDays = AuditLogRetentionDays,
+            ActiveEventId = _auditRecorder.ActiveEventId,
+            ActiveEventName = _auditRecorder.ActiveEventName
         };
         await _settingsStore.SaveAsync(settings);
+        HolyricsUrl = settings.HolyricsBaseUrl;
+        HolyricsToken = settings.HolyricsToken;
         _holyrics.Configure(settings.HolyricsBaseUrl, settings.HolyricsToken);
         SetupMessage = "Configurações salvas localmente ✓";
+    }
+
+    private async Task PersistAuditSettingsOnlyAsync()
+    {
+        try
+        {
+            AppSettings current = await _settingsStore.LoadAsync();
+            AppSettings updated = new()
+            {
+                HolyricsBaseUrl = current.HolyricsBaseUrl,
+                HolyricsToken = current.HolyricsToken,
+                DefaultBibleVersion = current.DefaultBibleVersion,
+                AudioDeviceName = current.AudioDeviceName,
+                StartInShadowMode = current.StartInShadowMode,
+                Theme = current.Theme,
+                EnableAuditLogging = EnableAuditLogging,
+                AuditLogRetentionDays = AuditLogRetentionDays,
+                ActiveEventId = _auditRecorder.ActiveEventId,
+                ActiveEventName = _auditRecorder.ActiveEventName
+            };
+            await _settingsStore.SaveAsync(updated);
+        }
+        catch
+        {
+            // Não interrompe a operação caso settings.json esteja indisponível.
+        }
+    }
+
+    private async Task StartNewEventAsync()
+    {
+        (string eventId, string eventName) = _auditRecorder.StartNewEvent(ActiveEventName);
+        _isLoadingSettings = true;
+        try
+        {
+            ActiveEventName = eventName;
+        }
+        finally
+        {
+            _isLoadingSettings = false;
+        }
+
+        RaisePropertyChanged(nameof(ActiveEventIdBadge));
+        await PersistAuditSettingsOnlyAsync();
+        AuditReportStatusMessage = EnableAuditLogging
+            ? $"Novo evento iniciado: “{eventName}” ({eventId})."
+            : $"Evento preparado: “{eventName}” ({eventId}). Ative o registro local para gravar.";
+        await RefreshAuditEventsAsync();
+    }
+
+    private async Task RefreshAuditEventsAsync()
+    {
+        try
+        {
+            string? previousId = _selectedReportEvent?.EventId;
+            IReadOnlyList<EventLogSummary> events = await _auditStore.ListEventsAsync();
+
+            SavedEvents.Clear();
+            foreach (EventLogSummary ev in events)
+            {
+                SavedEvents.Add(ev);
+            }
+
+            if (SavedEvents.Count == 0)
+            {
+                _selectedReportEvent = null;
+                RaisePropertyChanged(nameof(SelectedReportEvent));
+                AuditTimeline.Clear();
+                AuditReportHeadline = "Nenhum evento gravado localmente";
+                AuditAssertivenessSummary = "Sem registros locais para avaliar.";
+                AuditSimilaritySummary = "Similaridade média do algoritmo (não é taxa de acerto): —";
+                AuditOutcomesSummary = "SHADOW: 0 · Enviado s/ retorno: 0 · Confirmado: 0 · Bloqueado: 0 · Falha: 0";
+                if (_auditRecorder.WriteFailureCount > 0)
+                {
+                    AuditReportStatusMessage = $"Falhas ao gravar log: {_auditRecorder.WriteFailureCount} ({_auditRecorder.LastWriteError}).";
+                }
+                else
+                {
+                    AuditReportStatusMessage = EnableAuditLogging
+                        ? $"Registro ativo para “{ActiveEventName}”. Os eventos aparecerão aqui após o primeiro trecho/ação."
+                        : "Nenhum evento gravado ainda. Ative o registro local acima para gravar eventos deste culto.";
+                }
+
+                return;
+            }
+
+            EventLogSummary target = SavedEvents.FirstOrDefault(e => e.EventId == previousId)
+                ?? SavedEvents.FirstOrDefault(e => e.EventId == _auditRecorder.ActiveEventId)
+                ?? SavedEvents[0];
+
+            _selectedReportEvent = target;
+            RaisePropertyChanged(nameof(SelectedReportEvent));
+            await LoadSelectedAuditReportAsync();
+        }
+        catch (Exception ex)
+        {
+            AuditReportStatusMessage = $"Erro ao listar eventos locais: {ex.Message}";
+        }
+    }
+
+    private async Task LoadSelectedAuditReportAsync()
+    {
+        if (_selectedReportEvent is null)
+        {
+            return;
+        }
+
+        try
+        {
+            EventAuditReport report = await _auditStore.LoadReportAsync(_selectedReportEvent.EventId);
+            ApplyAuditReportToUi(report);
+        }
+        catch (Exception ex)
+        {
+            AuditReportStatusMessage = $"Erro ao carregar relatório: {ex.Message}";
+        }
+    }
+
+    private void ApplyAuditReportToUi(EventAuditReport report)
+    {
+        AuditTimeline.Clear();
+        for (int i = report.Entries.Count - 1; i >= 0; i--)
+        {
+            AuditLogEntry entry = report.Entries[i];
+            AuditVerdict verdict = report.Evaluations.TryGetValue(entry.EntryId, out AuditEntryEvaluation? eval)
+                ? eval.Verdict
+                : AuditVerdict.Unreviewed;
+
+            AuditTimeline.Add(new AuditTimelineItemViewModel(
+                entry,
+                verdict,
+                (item, newVerdict) => _ = EvaluateAuditEntryAsync(report.EventId, item, newVerdict)));
+        }
+
+        EventAuditMetrics m = report.Metrics;
+        AuditReportHeadline = $"{report.EventName} · {m.TotalEntries} registros ({m.TranscriptChunks} Whisper · {m.EvaluableActions} ações: {m.AutomaticActions} auto / {m.ManualActions} manual)";
+        AuditAssertivenessSummary = AuditReportCalculator.FormatAssertivenessSummary(m);
+        AuditSimilaritySummary = m.AverageAlgorithmSimilarity is double avg
+            ? $"Similaridade média do algoritmo (não é taxa de acerto): {avg * 100:0.0}%"
+            : "Similaridade média do algoritmo (não é taxa de acerto): —";
+        AuditOutcomesSummary = $"SHADOW: {m.ShadowActions} · Enviado s/ retorno: {m.LiveSentUnconfirmed} · Confirmado: {m.ConfirmedActions} · Bloqueado: {m.BlockedActions} · Falha: {m.FailedActions}";
+
+        List<string> notes = [];
+        if (m.SkippedCorruptedLines > 0)
+        {
+            notes.Add($"{m.SkippedCorruptedLines} linha(s) corrompida(s) ignorada(s)");
+        }
+
+        if (_auditRecorder.WriteFailureCount > 0)
+        {
+            notes.Add($"{_auditRecorder.WriteFailureCount} falha(s) de escrita ({_auditRecorder.LastWriteError})");
+        }
+
+        AuditReportStatusMessage = notes.Count > 0
+            ? string.Join(" · ", notes)
+            : "Linha do tempo mais recente no topo. Use os botões em cada item para julgar acertos, erros ou omissões.";
+    }
+
+    private async Task EvaluateAuditEntryAsync(string eventId, AuditTimelineItemViewModel item, AuditVerdict verdict)
+    {
+        try
+        {
+            AuditEntryEvaluation eval = new(item.EntryId, verdict, DateTimeOffset.UtcNow);
+            await _auditStore.SaveEvaluationAsync(eventId, eval);
+            item.Verdict = verdict;
+
+            EventAuditReport updated = await _auditStore.LoadReportAsync(eventId);
+            EventAuditMetrics m = updated.Metrics;
+            AuditAssertivenessSummary = AuditReportCalculator.FormatAssertivenessSummary(m);
+            AuditReportStatusMessage = $"Avaliação salva localmente ({item.VerdictLabel}).";
+        }
+        catch (Exception ex)
+        {
+            AuditReportStatusMessage = $"Erro ao salvar avaliação: {ex.Message}";
+        }
+    }
+
+    private async Task DeleteSelectedEventAsync()
+    {
+        if (_selectedReportEvent is null)
+        {
+            return;
+        }
+
+        try
+        {
+            string name = _selectedReportEvent.EventName;
+            await _auditStore.DeleteEventAsync(_selectedReportEvent.EventId);
+            AuditReportStatusMessage = $"Evento “{name}” removido do disco local.";
+            await RefreshAuditEventsAsync();
+        }
+        catch (Exception ex)
+        {
+            AuditReportStatusMessage = $"Erro ao apagar evento: {ex.Message}";
+        }
     }
 }

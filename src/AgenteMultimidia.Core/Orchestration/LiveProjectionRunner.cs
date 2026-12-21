@@ -1,26 +1,68 @@
 using AgenteMultimidia.Core.Abstractions;
 using AgenteMultimidia.Core.Alignment;
+using AgenteMultimidia.Core.Bible;
 using AgenteMultimidia.Core.Models;
 
 namespace AgenteMultimidia.Core.Orchestration;
 
+public enum BibleProjectionStatus
+{
+    Ignored,
+    DetectedOnly,
+    DetectedPaused,
+    DuplicateSuppressed,
+    BoundaryReached,
+    ChapterLimitUnknown,
+    SimulatedShadow,
+    ProjectedLive
+}
+
+public sealed record BibleProjectionResult(
+    BibleProjectionStatus Status,
+    BibleReference? Reference,
+    string? ContextBook,
+    int? ContextChapter,
+    BibleVoiceCommand? NavigationCommand = null,
+    string? Note = null);
+
 public sealed class LiveProjectionRunner
 {
     private readonly IProjectionController _controller;
+    private readonly IBibleTextProvider? _bibleTextProvider;
+    private readonly SemaphoreSlim _bibleGate = new(1, 1);
     private SlideTrackerOptions _options;
+    private string? _lastAutoBibleKey;
+    private double _lastAutoBibleProjectionSeconds = -1e9;
+    private string? _lastManualBibleKey;
+    private string? _lastAutoNavSignature;
+    private double _lastAutoNavSeconds = -1e9;
 
-    public LiveProjectionRunner(IProjectionController controller, SlideTrackerOptions? options = null)
+    public LiveProjectionRunner(
+        IProjectionController controller,
+        SlideTrackerOptions? options = null,
+        BibleReferenceParser? bibleParser = null,
+        IBibleTextProvider? bibleTextProvider = null)
     {
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         _options = options ?? new SlideTrackerOptions();
+        BibleParser = bibleParser ?? new BibleReferenceParser();
+        _bibleTextProvider = bibleTextProvider;
     }
 
     public SlideTracker? Tracker { get; private set; }
+    public BibleReferenceParser BibleParser { get; }
+    public BibleReference? CurrentBibleReference { get; private set; }
     public bool IsPaused { get; private set; }
+    public bool ShadowMode => _controller.ShadowMode;
     public bool IsTextHidden { get; private set; }
     public bool AutoHideInstrumental { get; set; } = true;
-    public double InstrumentalHideSeconds { get; set; } = 7.0;
+    public double InstrumentalHideSeconds { get; set; } = 10.0;
+    public double VocalPresenceConfidence { get; set; } = 0.48;
+    public double BibleDuplicateCooldownSeconds { get; set; } = 8.0;
+    public double BibleNavigationCooldownSeconds { get; set; } = 2.5;
     private double _lastVocalMatchSeconds = -1e9;
+    private double _lastObservedTimestampSeconds = -1e9;
+    private int _consecutiveModerateVocalHits;
 
     public void UpdateOptions(SlideTrackerOptions options)
     {
@@ -36,7 +78,22 @@ public sealed class LiveProjectionRunner
     {
         Tracker = new SlideTracker(song, _options, startIndex);
         _lastVocalMatchSeconds = -1e9;
+        _consecutiveModerateVocalHits = 0;
         return TextNormalizer.ExtractUniqueKeyterms(song.Items.Select(s => s.Text));
+    }
+
+    /// <summary>
+    /// Reinicia temporizadores dependentes do relógio da sessão de áudio (ex.: ao reiniciar Mic/Replay WAV).
+    /// </summary>
+    public void ResetSessionTiming()
+    {
+        _lastVocalMatchSeconds = -1e9;
+        _lastObservedTimestampSeconds = -1e9;
+        _lastAutoBibleProjectionSeconds = -1e9;
+        _lastAutoNavSeconds = -1e9;
+        _lastAutoNavSignature = null;
+        _consecutiveModerateVocalHits = 0;
+        Tracker?.ResetTiming();
     }
 
     public async Task SetTextHiddenAsync(bool hidden, CancellationToken cancellationToken = default)
@@ -46,12 +103,21 @@ public sealed class LiveProjectionRunner
             return;
         }
 
-        IsTextHidden = hidden;
+        // Só atualiza o estado local APÓS o envio ao controlador concluir com sucesso.
         await _controller.SetTextHiddenAsync(hidden, cancellationToken).ConfigureAwait(false);
+        IsTextHidden = hidden;
     }
 
     public async Task OnSilenceTickAsync(double timestampSeconds, CancellationToken cancellationToken = default)
     {
+        if (_lastObservedTimestampSeconds > -1e8 && timestampSeconds < _lastObservedTimestampSeconds)
+        {
+            ResetSessionTiming();
+        }
+
+        _lastObservedTimestampSeconds = timestampSeconds;
+        _consecutiveModerateVocalHits = 0;
+
         if (IsPaused || !AutoHideInstrumental || Tracker is null || IsTextHidden)
         {
             return;
@@ -68,6 +134,7 @@ public sealed class LiveProjectionRunner
     public void Resume(int? currentIndex = null)
     {
         IsPaused = false;
+        _consecutiveModerateVocalHits = 0;
         if (Tracker is not null)
         {
             Tracker.ResetWindow();
@@ -80,13 +147,47 @@ public sealed class LiveProjectionRunner
 
     public async Task SyncManualSlideAsync(int index, double? timestampSeconds = null, CancellationToken cancellationToken = default)
     {
-        Tracker?.SetCurrentIndex(index, timestampSeconds);
         if (IsTextHidden)
         {
             await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
         }
 
+        // Só confirma a mudança local no Tracker APÓS o comando ao controlador concluir com sucesso,
+        // preservando a sincronização local/remota em caso de erro HTTP.
         await _controller.GoToIndexAsync(index, cancellationToken).ConfigureAwait(false);
+
+        double? effectiveTs = timestampSeconds
+            ?? (_lastObservedTimestampSeconds > -1e8 ? _lastObservedTimestampSeconds : null);
+
+        if (effectiveTs.HasValue)
+        {
+            if (_lastObservedTimestampSeconds > -1e8 && effectiveTs.Value < _lastObservedTimestampSeconds)
+            {
+                ResetSessionTiming();
+            }
+
+            _lastObservedTimestampSeconds = effectiveTs.Value;
+            if (_lastVocalMatchSeconds > -1e8)
+            {
+                _lastVocalMatchSeconds = effectiveTs.Value;
+            }
+        }
+
+        _consecutiveModerateVocalHits = 0;
+        if (Tracker is not null)
+        {
+            Tracker.SetCurrentIndex(index, effectiveTs);
+            Tracker.ResetWindow();
+        }
+    }
+
+    /// <summary>
+    /// Reabre uma música no controlador pelo ID real retido (ShowLyrics / ShowSong).
+    /// Em SHADOW MODE o controlador bloqueia escritas HTTP.
+    /// </summary>
+    public Task ReopenSongAsync(string realSongId, int? initialIndex = null, CancellationToken cancellationToken = default)
+    {
+        return _controller.ShowSongAsync(realSongId, initialIndex, cancellationToken);
     }
 
     public async Task<AlignmentDecision?> OnTranscriptAsync(TranscriptChunk chunk, CancellationToken cancellationToken = default)
@@ -96,38 +197,500 @@ public sealed class LiveProjectionRunner
             return null;
         }
 
+        if (_lastObservedTimestampSeconds > -1e8 && chunk.TimestampSeconds < _lastObservedTimestampSeconds)
+        {
+            ResetSessionTiming();
+        }
+
+        _lastObservedTimestampSeconds = chunk.TimestampSeconds;
+
+        SlideTrackerState preState = Tracker.CaptureState();
         AlignmentDecision decision = Tracker.Update(chunk);
 
-        if (decision.Confidence >= _options.MinConfidence || decision.Action != AlignmentAction.Hold)
+        bool isCooldownHold = decision.Action == AlignmentAction.Hold
+            && decision.Reason.StartsWith("Em cooldown", StringComparison.OrdinalIgnoreCase);
+        bool strongVocal = decision.Confidence >= _options.MinConfidence || decision.Action != AlignmentAction.Hold;
+        bool moderateVocal = decision.Confidence >= VocalPresenceConfidence;
+
+        if (strongVocal)
         {
             _lastVocalMatchSeconds = chunk.TimestampSeconds;
-            if (IsTextHidden)
+            _consecutiveModerateVocalHits = 0;
+        }
+        else if (moderateVocal || isCooldownHold)
+        {
+            // Canto parcialmente reconhecido ou trecho logo após troca recente mantém texto visível (não conta como instrumental).
+            if (_lastVocalMatchSeconds > -1e8 || moderateVocal)
             {
-                await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                _lastVocalMatchSeconds = chunk.TimestampSeconds;
+            }
+
+            if (moderateVocal)
+            {
+                _consecutiveModerateVocalHits++;
             }
         }
-        else if (AutoHideInstrumental && !IsTextHidden && _lastVocalMatchSeconds > -1e8
-            && (chunk.TimestampSeconds - _lastVocalMatchSeconds) >= InstrumentalHideSeconds)
+        else
         {
-            await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
+            _consecutiveModerateVocalHits = 0;
         }
 
-        if (decision.Action == AlignmentAction.Advance)
+        try
         {
-            if (decision.TargetIndex == decision.CurrentIndex + 1)
+            if (IsTextHidden && (strongVocal || _consecutiveModerateVocalHits >= 2))
             {
-                await _controller.NextSlideAsync(cancellationToken).ConfigureAwait(false);
+                await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                _consecutiveModerateVocalHits = 0;
             }
-            else
+            else if (!strongVocal && !moderateVocal && !isCooldownHold
+                && AutoHideInstrumental && !IsTextHidden && _lastVocalMatchSeconds > -1e8
+                && (chunk.TimestampSeconds - _lastVocalMatchSeconds) >= InstrumentalHideSeconds)
+            {
+                await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (decision.Action == AlignmentAction.Advance)
+            {
+                if (decision.TargetIndex == decision.CurrentIndex + 1)
+                {
+                    await _controller.NextSlideAsync(cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _controller.GoToIndexAsync(decision.TargetIndex, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            else if (decision.Action == AlignmentAction.Jump)
             {
                 await _controller.GoToIndexAsync(decision.TargetIndex, cancellationToken).ConfigureAwait(false);
             }
         }
-        else if (decision.Action == AlignmentAction.Jump)
+        catch
         {
-            await _controller.GoToIndexAsync(decision.TargetIndex, cancellationToken).ConfigureAwait(false);
+            // Em falha de envio (HTTP/rede), restaura o índice anterior do Tracker para não divergir do Holyrics.
+            if (decision.Action != AlignmentAction.Hold)
+            {
+                Tracker.RestoreState(preState);
+            }
+
+            throw;
         }
 
         return decision;
     }
+
+    /// <summary>
+    /// Registra uma projeção manual de versículo sem sobrescrever a supressão da janela deslizante
+    /// da referência automática anterior (evita que a janela anterior desfaça o ajuste manual).
+    /// </summary>
+    public void RecordManualBibleProjection(BibleReference reference, double? timestampSeconds = null)
+    {
+        ArgumentNullException.ThrowIfNull(reference);
+        CurrentBibleReference = reference;
+        _lastManualBibleKey = BuildBibleKey(reference);
+        _lastAutoNavSignature = null;
+        double ts = timestampSeconds ?? (_lastObservedTimestampSeconds > -1e8 ? _lastObservedTimestampSeconds : 0.0);
+        BibleParser.SetContext(reference.Book, reference.Chapter, ts);
+    }
+
+    /// <summary>
+    /// Atualiza apenas a referência bíblica local (ex.: ao trocar a versão na UI antes de projetar).
+    /// </summary>
+    public void SetCurrentBibleVersion(string bibleVersion)
+    {
+        if (CurrentBibleReference is not null && !string.IsNullOrWhiteSpace(bibleVersion))
+        {
+            CurrentBibleReference = CurrentBibleReference with { Version = bibleVersion.Trim().ToUpperInvariant() };
+        }
+    }
+
+    /// <summary>
+    /// Navegação manual por botões (← Verso ant. / Verso próx. →), respeitando limites de capítulo,
+    /// versão selecionada, SHADOW MODE e preservação de estado em falha HTTP.
+    /// </summary>
+    public async Task<BibleProjectionResult> StepBibleVerseAsync(
+        int delta,
+        string bibleVersion,
+        double? timestampSeconds = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (delta == 0)
+        {
+            return new BibleProjectionResult(
+                BibleProjectionStatus.Ignored,
+                CurrentBibleReference,
+                BibleParser.LastBook,
+                BibleParser.LastChapter);
+        }
+
+        await _bibleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            BibleReference? cur = CurrentBibleReference;
+            if (cur is null)
+            {
+                return new BibleProjectionResult(
+                    BibleProjectionStatus.Ignored,
+                    null,
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter,
+                    Note: "Nenhum versículo ativo para navegar.");
+            }
+
+            BibleNavigationDirection dir = delta > 0 ? BibleNavigationDirection.Next : BibleNavigationDirection.Previous;
+            int steps = Math.Abs(delta);
+            (BibleReference? targetRef, BibleProjectionStatus? blockedStatus, string? boundaryNote) = await ResolveSteppedReferenceAsync(
+                cur,
+                dir,
+                steps,
+                bibleVersion,
+                cancellationToken).ConfigureAwait(false);
+
+            if (targetRef is null)
+            {
+                return new BibleProjectionResult(
+                    blockedStatus ?? BibleProjectionStatus.BoundaryReached,
+                    cur with { Version = bibleVersion },
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter,
+                    Note: boundaryNote);
+            }
+
+            await _controller.ShowVerseAsync(targetRef, cancellationToken).ConfigureAwait(false);
+
+            double ts = timestampSeconds ?? (_lastObservedTimestampSeconds > -1e8 ? _lastObservedTimestampSeconds : 0.0);
+            CurrentBibleReference = targetRef;
+            _lastManualBibleKey = BuildBibleKey(targetRef);
+            _lastAutoNavSignature = null;
+            BibleParser.SetContext(targetRef.Book, targetRef.Chapter, ts);
+
+            return new BibleProjectionResult(
+                _controller.ShadowMode ? BibleProjectionStatus.SimulatedShadow : BibleProjectionStatus.ProjectedLive,
+                targetRef,
+                BibleParser.LastBook,
+                BibleParser.LastChapter,
+                Note: boundaryNote);
+        }
+        finally
+        {
+            _bibleGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Executa um comando vocal contextual de navegação bíblica (ex.: "próximo versículo", "avança",
+    /// "volta um versículo") preservando contexto, versão, deduplicação, limites de capítulo,
+    /// SHADOW MODE, pausa e rollback em falha de envio.
+    /// </summary>
+    public async Task<BibleProjectionResult> OnBibleVoiceCommandAsync(
+        string deltaText,
+        double timestampSeconds,
+        string bibleVersion,
+        string? fullContextText = null,
+        CancellationToken cancellationToken = default)
+    {
+        BibleVoiceCommand? cmd = BibleVoiceCommandParser.Parse(deltaText, fullContextText);
+        if (cmd is null)
+        {
+            return new BibleProjectionResult(
+                BibleProjectionStatus.Ignored,
+                CurrentBibleReference,
+                BibleParser.LastBook,
+                BibleParser.LastChapter);
+        }
+
+        await _bibleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_lastObservedTimestampSeconds > -1e8 && timestampSeconds < _lastObservedTimestampSeconds)
+            {
+                _lastAutoNavSeconds = -1e9;
+                _lastAutoNavSignature = null;
+            }
+
+            _lastObservedTimestampSeconds = timestampSeconds;
+
+            BibleReference? cur = CurrentBibleReference;
+            if (cur is null || BibleParser.LastBook is null || BibleParser.LastChapter is null)
+            {
+                return new BibleProjectionResult(
+                    BibleProjectionStatus.Ignored,
+                    null,
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter,
+                    NavigationCommand: cmd,
+                    Note: "Comando vocal de versículo ignorado: nenhum versículo ativo no contexto.");
+            }
+
+            if (IsPaused)
+            {
+                return new BibleProjectionResult(
+                    BibleProjectionStatus.DetectedPaused,
+                    cur with { Version = bibleVersion },
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter,
+                    NavigationCommand: cmd,
+                    Note: $"Comando '{cmd.MatchedPhrase}' detectado (IA pausada — não executado).");
+            }
+
+            string navSignature = $"{cmd.Direction}|{cmd.Steps}";
+            if (_lastAutoNavSeconds > -1e8 && timestampSeconds < _lastAutoNavSeconds)
+            {
+                _lastAutoNavSeconds = -1e9;
+            }
+
+            bool isDuplicateCommand = string.Equals(navSignature, _lastAutoNavSignature, StringComparison.Ordinal)
+                && (timestampSeconds - _lastAutoNavSeconds) < BibleNavigationCooldownSeconds;
+            if (isDuplicateCommand)
+            {
+                return new BibleProjectionResult(
+                    BibleProjectionStatus.DuplicateSuppressed,
+                    cur with { Version = bibleVersion },
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter,
+                    NavigationCommand: cmd,
+                    Note: "Comando repetido na janela deslizante suprimido.");
+            }
+
+            (BibleReference? targetRef, BibleProjectionStatus? blockedStatus, string? boundaryNote) = await ResolveSteppedReferenceAsync(
+                cur,
+                cmd.Direction,
+                cmd.Steps,
+                bibleVersion,
+                cancellationToken).ConfigureAwait(false);
+
+            if (targetRef is null)
+            {
+                // Só aplica cooldown de duplicata quando o limite real do capítulo foi atingido;
+                // se a contagem estava indisponível/falhou, não suprime retry posterior caso o provedor se recupere.
+                if (blockedStatus == BibleProjectionStatus.BoundaryReached)
+                {
+                    _lastAutoNavSignature = navSignature;
+                    _lastAutoNavSeconds = timestampSeconds;
+                }
+
+                return new BibleProjectionResult(
+                    blockedStatus ?? BibleProjectionStatus.BoundaryReached,
+                    cur with { Version = bibleVersion },
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter,
+                    NavigationCommand: cmd,
+                    Note: boundaryNote);
+            }
+
+            // Só confirma referência e deduplicação APÓS o envio ao controlador concluir com sucesso.
+            await _controller.ShowVerseAsync(targetRef, cancellationToken).ConfigureAwait(false);
+
+            CurrentBibleReference = targetRef;
+            BibleParser.SetContext(targetRef.Book, targetRef.Chapter, timestampSeconds);
+            _lastAutoNavSignature = navSignature;
+            _lastAutoNavSeconds = timestampSeconds;
+            _lastAutoBibleKey = BuildBibleKey(targetRef);
+            _lastAutoBibleProjectionSeconds = timestampSeconds;
+            _lastManualBibleKey = null;
+
+            return new BibleProjectionResult(
+                _controller.ShadowMode ? BibleProjectionStatus.SimulatedShadow : BibleProjectionStatus.ProjectedLive,
+                targetRef,
+                BibleParser.LastBook,
+                BibleParser.LastChapter,
+                NavigationCommand: cmd,
+                Note: boundaryNote ?? $"Navegação por voz ({cmd.MatchedPhrase}): {targetRef.Formatted}.");
+        }
+        finally
+        {
+            _bibleGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Processa um trecho transcrito no modo Palavra e, quando `autoProject` estiver ativo,
+    /// `IsPaused` for falso e não for repetição imediata da janela deslizante, projeta o versículo
+    /// no controlador (em SHADOW MODE o controlador bloqueia escritas HTTP).
+    /// </summary>
+    public async Task<BibleProjectionResult> OnBibleTranscriptAsync(
+        string text,
+        double timestampSeconds,
+        string bibleVersion,
+        bool autoProject = true,
+        CancellationToken cancellationToken = default)
+    {
+        await _bibleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _lastObservedTimestampSeconds = timestampSeconds;
+            BibleReference? parsed = BibleParser.Parse(text, timestampSeconds);
+            if (parsed is null)
+            {
+                return new BibleProjectionResult(
+                    BibleProjectionStatus.Ignored,
+                    null,
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter);
+            }
+
+            BibleReference resolved = parsed with { Version = bibleVersion };
+            if (!autoProject)
+            {
+                CurrentBibleReference = resolved;
+                _lastAutoNavSignature = null;
+                return new BibleProjectionResult(
+                    BibleProjectionStatus.DetectedOnly,
+                    resolved,
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter,
+                    Note: resolved.IsImplicitVerseOne
+                        ? "Capítulo sem versículo — abrindo no v.1 (aguardando versículo ou projeção manual)."
+                        : null);
+            }
+
+            if (IsPaused)
+            {
+                return new BibleProjectionResult(
+                    BibleProjectionStatus.DetectedPaused,
+                    resolved,
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter);
+            }
+
+            string key = BuildBibleKey(resolved);
+            if (_lastAutoBibleProjectionSeconds > -1e8 && timestampSeconds < _lastAutoBibleProjectionSeconds)
+            {
+                _lastAutoBibleProjectionSeconds = -1e9;
+            }
+
+            bool isSlidingWindowRepeat = string.Equals(key, _lastAutoBibleKey, StringComparison.OrdinalIgnoreCase)
+                && (timestampSeconds - _lastAutoBibleProjectionSeconds) < BibleDuplicateCooldownSeconds;
+            bool alreadyProjectedManually = string.Equals(key, _lastManualBibleKey, StringComparison.OrdinalIgnoreCase);
+
+            if (isSlidingWindowRepeat || alreadyProjectedManually)
+            {
+                return new BibleProjectionResult(
+                    BibleProjectionStatus.DuplicateSuppressed,
+                    resolved,
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter);
+            }
+
+            // Só grava a referência ativa e a deduplicação APÓS o envio bem-sucedido para não suprimir retry em caso de falha
+            await _controller.ShowVerseAsync(resolved, cancellationToken).ConfigureAwait(false);
+
+            CurrentBibleReference = resolved;
+            _lastAutoBibleKey = key;
+            _lastAutoBibleProjectionSeconds = timestampSeconds;
+            _lastManualBibleKey = null;
+            _lastAutoNavSignature = null;
+
+            return new BibleProjectionResult(
+                _controller.ShadowMode ? BibleProjectionStatus.SimulatedShadow : BibleProjectionStatus.ProjectedLive,
+                resolved,
+                BibleParser.LastBook,
+                BibleParser.LastChapter,
+                Note: resolved.IsImplicitVerseOne
+                    ? "Capítulo sem versículo — aberto no v.1."
+                    : null);
+        }
+        finally
+        {
+            _bibleGate.Release();
+        }
+    }
+
+    private async Task<(BibleReference? Target, BibleProjectionStatus? BlockedStatus, string? Note)> ResolveSteppedReferenceAsync(
+        BibleReference current,
+        BibleNavigationDirection direction,
+        int steps,
+        string bibleVersion,
+        CancellationToken cancellationToken)
+    {
+        int clampedSteps = Math.Clamp(steps, 1, 5);
+
+        // Retrocesso (Previous): o limite inferior é invariante (v.1) em todos os capítulos e traduções.
+        if (direction == BibleNavigationDirection.Previous)
+        {
+            if (current.VerseStart <= 1 && current.VerseEnd is null)
+            {
+                return (null, BibleProjectionStatus.BoundaryReached,
+                    $"Já está no versículo 1 de {current.Book} {current.Chapter} (início do capítulo).");
+            }
+
+            int rawPrev = current.VerseStart - clampedSteps;
+            int targetPrev = Math.Max(1, rawPrev);
+            string? prevNote = rawPrev < 1
+                ? $"Ajustado ao início de {current.Book} {current.Chapter} (v.1)."
+                : null;
+
+            return (
+                new BibleReference(
+                    current.Book,
+                    current.Chapter,
+                    targetPrev,
+                    VerseEnd: null,
+                    Version: bibleVersion,
+                    ResolvedFromContext: true,
+                    IsImplicitVerseOne: false),
+                null,
+                prevNote);
+        }
+
+        // Avanço (Next): como ShowVerse é documentado como método sem retorno na API do Holyrics
+        // (não garante erro nem confirma fim de capítulo), NUNCA usa MaxVerseInBible (176) como fallback
+        // quando a contagem real do capítulo é desconhecida ou falhou — evita fabricar versículo inexistente.
+        int currentAnchor = current.VerseEnd ?? current.VerseStart;
+        if (_bibleTextProvider is null)
+        {
+            return (null, BibleProjectionStatus.ChapterLimitUnknown,
+                $"Avanço bloqueado: limite de versículos de {current.Book} {current.Chapter} ({bibleVersion}) desconhecido sem fonte bíblica verificada. Informe o versículo explicitamente.");
+        }
+
+        int? maxVerseInChapter;
+        try
+        {
+            maxVerseInChapter = await _bibleTextProvider
+                .GetChapterVerseCountAsync(current.Book, current.Chapter, bibleVersion, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (null, BibleProjectionStatus.ChapterLimitUnknown,
+                $"Avanço bloqueado: falha ao consultar o limite de versículos de {current.Book} {current.Chapter} ({bibleVersion}): {ex.Message}");
+        }
+
+        if (maxVerseInChapter is not int maxV || maxV < 1)
+        {
+            return (null, BibleProjectionStatus.ChapterLimitUnknown,
+                $"Avanço bloqueado: contagem de versículos de {current.Book} {current.Chapter} indisponível para {bibleVersion} (ShowVerse não valida fim de capítulo). Informe o versículo explicitamente.");
+        }
+
+        if (currentAnchor >= maxV)
+        {
+            return (null, BibleProjectionStatus.BoundaryReached,
+                $"Fim do capítulo: {current.Book} {current.Chapter} possui {maxV} versículo(s) em {bibleVersion}.");
+        }
+
+        int rawTarget = currentAnchor + clampedSteps;
+        int targetVerse = Math.Min(rawTarget, maxV);
+        string? note = rawTarget > maxV
+            ? $"Ajustado ao último versículo de {current.Book} {current.Chapter} (v.{maxV})."
+            : null;
+
+        return (
+            new BibleReference(
+                current.Book,
+                current.Chapter,
+                targetVerse,
+                VerseEnd: null,
+                Version: bibleVersion,
+                ResolvedFromContext: true,
+                IsImplicitVerseOne: false),
+            null,
+            note);
+    }
+
+    private static string BuildBibleKey(BibleReference reference) =>
+        $"{reference.Formatted}|{reference.Version ?? string.Empty}";
 }
