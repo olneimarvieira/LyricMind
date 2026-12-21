@@ -51,4 +51,28 @@ public sealed class TranscriptDeltaExtractorTests
 
         Assert.Equal("a nossa voz", delta);
     }
+
+    [Fact]
+    public void DiscoverLocalWavFiles_FindsWavFilesAndPrioritizesSampleWav()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"lyricmind-wav-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            File.WriteAllText(Path.Combine(tempDir, "notes.txt"), "ignored");
+            File.WriteAllBytes(Path.Combine(tempDir, "zebra.wav"), [0, 1]);
+            File.WriteAllBytes(Path.Combine(tempDir, "alpha.wav"), [0, 1]);
+            File.WriteAllBytes(Path.Combine(tempDir, "sample.wav"), [0, 1]);
+
+            IReadOnlyList<string> found = NativeWhisperSession.DiscoverLocalWavFiles(tempDir);
+            Assert.Equal(3, found.Count);
+            Assert.Equal("sample.wav", Path.GetFileName(found[0]));
+            Assert.Equal("alpha.wav", Path.GetFileName(found[1]));
+            Assert.Equal("zebra.wav", Path.GetFileName(found[2]));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

@@ -76,6 +76,68 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
         return null;
     }
 
+    public static IReadOnlyList<string> DiscoverLocalWavFiles(string? explicitDirectory = null)
+    {
+        List<string> results = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddFile(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            {
+                return;
+            }
+
+            string full = Path.GetFullPath(path);
+            if (seen.Add(full))
+            {
+                results.Add(full);
+            }
+        }
+
+        void ScanDir(string dirPath)
+        {
+            if (!Directory.Exists(dirPath))
+            {
+                return;
+            }
+
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(dirPath, "*.wav", SearchOption.TopDirectoryOnly)
+                    .OrderBy(f => string.Equals(Path.GetFileName(f), "sample.wav", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                    .ThenBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase))
+                {
+                    TryAddFile(file);
+                }
+            }
+            catch
+            {
+                // Ignora diretórios sem permissão de leitura.
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(explicitDirectory))
+        {
+            ScanDir(explicitDirectory);
+            return results;
+        }
+
+        TryAddFile(Environment.GetEnvironmentVariable("LYRICMIND_SAMPLE_WAV"));
+
+        foreach (string start in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
+        {
+            DirectoryInfo? dir = new(start);
+            while (dir is not null)
+            {
+                ScanDir(Path.Combine(dir.FullName, "data", "audio"));
+                dir = dir.Parent;
+            }
+        }
+
+        return results;
+    }
+
     public async Task EnsureModelLoadedAsync(Action<NativeWhisperEvent> onEvent, CancellationToken cancellationToken)
     {
         string modelPath = ResolveModelPath();
@@ -134,7 +196,7 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
         Func<string?> promptProvider,
         Action<NativeWhisperEvent> onEvent,
         double windowSeconds = 4.0,
-        double stepSeconds = 1.1,
+        double stepSeconds = 0.85,
         CancellationToken cancellationToken = default)
     {
         await EnsureModelLoadedAsync(onEvent, cancellationToken).ConfigureAwait(false);
@@ -251,7 +313,8 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
         Action<NativeWhisperEvent> onEvent,
         double windowSeconds = 4.0,
         double stepSeconds = 1.2,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool playAudio = true)
     {
         await EnsureModelLoadedAsync(onEvent, cancellationToken).ConfigureAwait(false);
         if (_factory is null)
@@ -269,7 +332,7 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
 
         try
         {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && File.Exists("/usr/bin/afplay"))
+            if (playAudio && RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && File.Exists("/usr/bin/afplay"))
             {
                 player = Process.Start(new ProcessStartInfo
                 {
@@ -288,13 +351,13 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
 
             while (!cancellationToken.IsCancellationRequested)
             {
-                double elapsed = clock.Elapsed.TotalSeconds;
+                double elapsed = playAudio ? clock.Elapsed.TotalSeconds : nextTick;
                 if (elapsed >= clipDuration + 0.4 || (player is not null && player.HasExited))
                 {
                     break;
                 }
 
-                if (elapsed < nextTick)
+                if (playAudio && elapsed < nextTick)
                 {
                     await Task.Delay(50, cancellationToken).ConfigureAwait(false);
                     continue;
@@ -344,7 +407,9 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
                     }
                 }
 
-                nextTick = Math.Max(nextTick + stepSeconds, clock.Elapsed.TotalSeconds + 0.15);
+                nextTick = playAudio
+                    ? Math.Max(nextTick + stepSeconds, clock.Elapsed.TotalSeconds + 0.15)
+                    : nextTick + stepSeconds;
             }
 
             onEvent(new NativeWhisperEvent("done"));

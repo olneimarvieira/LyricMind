@@ -1,82 +1,183 @@
-# Arquitetura do LyricMind
+# Arquitetura Visual do LyricMind
 
-Este documento descreve a arquitetura real implementada hoje no repositório (solução principal em **.NET 10 + Avalonia UI**) e como ela evoluiu a partir do protótipo da Fase 0 em Python.
+Este documento apresenta de forma visual a arquitetura atual do **LyricMind** (`.NET 10` + `Avalonia UI 12.2.2` + `Whisper.net 1.9.1`) e detalha a **inteligência de alinhamento, similaridade, roteamento automático e segurança de cabine**.
 
 ---
 
-## 1. Visão Geral do Pipeline
+## 1. Fluxo Geral do Sistema (End-to-End)
 
-O LyricMind evita o uso contínuo de visão computacional ou LLMs pesados. Em vez disso, usa um pipeline local orientado a eventos, com latência previsível e custo operacional zero quando executado com **Whisper.net** offline:
+```mermaid
+flowchart LR
+    A["Entrada de Áudio Global (Mic / USB / NDI Audio / WAV)"] --> B["SoundFlowAudioCapture (16 kHz mono F32 + RMS + VU)"]
+    B --> C["NativeWhisperSession (Whisper.net · Metal/CPU + AGC)"]
+    C --> D["TranscriptDeltaExtractor (remove sobreposição e alucinações)"]
+    D --> E{"ServiceModeRouter (Louvor ↔ Palavra)"}
 
-```text
-[Áudio: Mic / USB / NDI Audio]
-        │  SoundFlowAudioCapture (16 kHz mono F32 + buffer circular + VU)
-        ▼
-[Transcrição: NativeWhisperSession]
-        │  Whisper.net 1.9.1 (ggml-large-v3-turbo-q5_0.bin · Metal/CPU)
-        │  Ganho suave (AGC) + extração de delta (TranscriptDeltaExtractor)
-        ├──► Fluxo Louvor ──► SlideTracker ──► LiveProjectionRunner ──► HolyricsClient (HTTP LAN)
-        └──► Fluxo Palavra ─► BibleReferenceParser (memória livro/cap) ─► HolyricsClient.ShowVerseAsync
+    E -->|"Música / Canto"| F["SlideTracker + LiveProjectionRunner"]
+    E -->|"Versículo / Comando de Voz"| G["BibleReferenceParser + BibleVoiceCommandParser"]
+
+    F --> H{"Guarda de Segurança (SHADOW / Pausa / Cooldown)"}
+    G --> H
+
+    H -->|"AO VIVO"| I["HolyricsClient (HTTP LAN JSON)"]
+    H -->|"SHADOW MODE"| J["Simulação Local na UI (0 HTTP de escrita)"]
+
+    I -.->|"Polling somente leitura (2,5s)"| K["Sync Automático (GetCurrentPresentation / GetSong)"]
+    D -.-> L["EventAuditRecorder (opt-in NDJSON local)"]
+    H -.-> L
+    L --> M["Relatório Pós-Culto no Setup (Assertividade Humana)"]
 ```
 
 ---
 
-## 2. Camadas e Projetos (.NET 10)
+## 2. Inteligência de Louvor: Similaridade Fuzzy, Anti-Oscilação e F9
 
-A solução [`AgenteMultimidia.sln`](../AgenteMultimidia.sln) segue separação limpa em três camadas (com `Nullable=enable` e `TreatWarningsAsErrors=true` em [`Directory.Build.props`](../Directory.Build.props)):
+O grande desafio em cultos ao vivo é que o STT (mesmo local com Whisper v3 Turbo) raramente devolve 100% das palavras idênticas em mix de banda + voz. Por isso, o **`SlideTracker`** (`src/AgenteMultimidia.Core/Alignment/SlideTracker.cs`) **não busca frase exata** — ele combina múltiplas camadas de inteligência determinística:
 
-### `AgenteMultimidia.Core` (sem dependências de UI ou SO)
-- **Contratos plugáveis (`Abstractions/Contracts.cs`):**
-  - `IAudioSource`: captura de áudio PCM 16 kHz mono (`FullMix` ou `VocalAux`).
-  - `ISttProvider`: motor de transcrição (offline ou nuvem).
-  - `IProjectionController`: controle de software de projeção (`ShadowMode`, slides, `F9`, versículos, leitura e cadastro).
-  - `ISettingsStore`: persistência de configurações locais.
-- **Alinhamento de Louvor (`Alignment/`):**
-  - `TextNormalizer`: normalização PT-BR (remoção de acentos, pontuação e tokenização).
-  - `SlideTracker`: janela deslizante sobre transcrição em tempo real, suportando **Modo Exato** (padrão — avança ao completar a frase final ou iniciar o próximo slide) e **Modo Antecipação** (opcional), pulo para refrão/ponte, *cooldown* anti-tremor e `HOLD` em falas espontâneas.
-- **Orquestração (`Orchestration/LiveProjectionRunner.cs`):**
-  - Coordena `SlideTracker` + `IProjectionController`, aplica **Kill-Switch (`Pause`/`Resume`)**, sincronização manual e ocultação automática de texto (`SetTextHiddenAsync` / `F9`) após pausas instrumentais prolongadas, reexibindo automaticamente quando a voz retorna.
-- **Palavra (`Bible/BibleReferenceParser.cs`):**
-  - Expressões regulares PT-BR para livros da Bíblia (nomes completos e abreviações), memória contextual (`LastBook`, `LastChapter`) com expiração temporal para citações em duas partes (ex.: *"Isaías 55"* seguido de *"Versículo 3"*) e descarte de menções genéricas.
-- **Descoberta e Formatação (`Discovery/` — P1):**
-  - `SongIdentifier`: correspondência fuzzy de trecho cantado contra um catálogo de músicas.
-  - `LyricsFormatter`: quebra letras brutas com marcações `[Verso]`/`[Refrão]` em slides balanceados.
-  - *Nota:* ambos existem e estão cobertos por testes unitários, mas ainda aguardam integração ao fluxo automático da UI desktop.
+```mermaid
+flowchart TD
+    T["Trecho do Whisper (delta + full)"] --> N["TextNormalizer (remove acentos, pontuação e hífens)"]
+    N --> W["Janela Deslizante (últimas palavras cantadas)"]
+    W --> S["Cálculo de Similaridade por Slide"]
 
-### `AgenteMultimidia.Infrastructure`
-- **`Audio/SoundFlowAudioCapture.cs`:** captura nativa via `SoundFlow 1.4.2` (`MiniAudioEngine` — CoreAudio no macOS, WASAPI no Windows), com listagem de dispositivos reais, fallback seguro para o dispositivo padrão do SO e cálculo de RMS global + RMS recente (1,5 s).
-- **`Stt/NativeWhisperSession.cs`:** motor nativo `Whisper.net 1.9.1` (com runtime Metal para Apple Silicon e CPU), download automático do modelo GGML (~547 MB) na 1ª execução, AGC suave para microfones de baixo ganho e suporte tanto a microfone ao vivo quanto a replay de arquivo WAV.
-- **`Stt/TranscriptDeltaExtractor.cs`:** extrai apenas as palavras novas entre janelas deslizantes sobrepostas e filtra alucinações comuns do Whisper.
-- **`Stt/HardwareAdvisor.cs`:** inspeciona arquitetura/núcleos do sistema para recomendar o motor adequado.
-- **`Projection/HolyricsClient.cs`:** cliente HTTP local para o Holyrics API Server (`GetCurrentPresentation`, `GetSong`, `ActionNext`, `ActionPrevious`, `ActionGoToIndex`, `SetF9`, `ShowVerse`, `CreateItem/CreateSong`), bloqueando automaticamente chamadas de escrita quando `ShadowMode = true`.
-- **`Persistence/JsonSettingsStore.cs`:** grava e carrega configurações em JSON na pasta de dados do usuário (`ApplicationData`).
-- *Legado em revisão:* `Stt/WhisperBridgeProcess.cs` (ponte antiga para script Python, não utilizada pelo fluxo desktop atual).
+    subgraph Sim["Motor de Similaridade (Fuzzy + Contexto)"]
+        S1["Similaridade por Token (Levenshtein + stem leve)"]
+        S2["Tolerância a 1 palavra trocada, ausente ou inserida"]
+        S3["Antecipação na Penúltima Cláusula + Abertura do Próximo Slide"]
+        S4["Via Expressa de Retorno (índice em memória das aberturas únicas de cada slide)"]
+        S5["Desempate por Proximidade em Refrões Duplicados (prioriza próximo/atual)"]
+    end
 
-### `AgenteMultimidia.Desktop`
-- **Avalonia UI `12.2.2`** multiplataforma (macOS e Windows), tema **Escuro / Claro / Sistema**, atalhos de cabine (`Espaço`, `←`, `→`, `R`, `F9`, `S`), polling automático do Holyrics a cada 3 s após conexão confirmada e modo CLI `--diag` em `Program.cs` para diagnóstico rápido de áudio e Whisper.net.
+    S --> Sim
+    Sim --> M{"Antecipação (padrão) vs Modo Exato?"}
+
+    M -->|"Antecipação (padrão)"| E2["Adianta na penúltima cláusula única (slides 7+ palavras, compensa 0,85 s do Whisper)"]
+    M -->|"Modo Exato"| E1["Avança somente ao concluir a linha final ou iniciar o próximo slide"]
+
+    E1 --> G{"Camadas de Proteção"}
+    E2 --> G
+
+    subgraph Guard["Proteção contra Erros de Cabine"]
+        G1["Anti-Oscilação: bloqueia eco atrasado da cauda (ex.: 4 → 5 → 4), mas permite retorno rápido pelo início único"]
+        G2["Confirmação Dupla p/ Saltos Distantes à Frente (evita pular 3 → 13 por ruído)"]
+        G3["HOLD em Fala Espontânea (ex.: 'levante as mãos, igreja')"]
+        G4["Cooldown de Seleção Manual (relógio único sincronizado)"]
+        G5["Rollback em Falha HTTP (mantém índice local fiel ao remoto)"]
+    end
+
+    G --> Guard
+    Guard -->|"Aprovado"| P["ActionNext / ActionGoToIndex (0-based)"]
+    Guard -->|"Rejeitado"| H["HOLD (mantém slide atual)"]
+```
+
+### F9 Inteligente (Ocultar Texto em Momentos Instrumentais)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Visivel: Slide ativo na tela
+    Visivel --> PausaCurta: Silêncio entre linhas (< limiar)
+    PausaCurta --> Visivel: Nova correspondência vocal ou baixa confiança tolerada
+    Visivel --> OcultoF9: Silêncio instrumental prolongado confirmado (SetF9 enable=true)
+    OcultoF9 --> Visivel: Voz retorna com correspondência na música (SetF9 enable=false)
+    OcultoF9 --> Visivel: Seleção manual do operador (reexibe automaticamente)
+```
 
 ---
 
-## 3. Topologia de Rede Recomendada na Igreja
+## 3. Inteligência de Palavra e Roteamento Automático (Louvor ↔ Palavra)
 
-O LyricMind foi desenhado para rodar **sem instalar nada extra no PC do Holyrics**:
+```mermaid
+flowchart TD
+    IN["Transcrição Whisper (delta + full)"] --> R{"ServiceModeRouter (controle de epoch + concorrência)"}
 
-1. **PC da Cabine (Windows):** executa o **Holyrics** com o **API Server** ativado na rede local (ex.: `http://192.168.1.50:8080`).
-2. **PC da Live (vMix) ou Mesa de Som:** envia o áudio para o computador do LyricMind via **NDI** (`NDI Virtual Input` no Mac/PC → dispositivo virtual `NDI Audio`) ou interface USB/auxiliar.
-3. **Computador do LyricMind (Mac Apple Silicon ou Windows):** processa o áudio localmente com `Whisper.net` e envia apenas comandos HTTP JSON leves para o Holyrics na mesma LAN.
+    R -->|"Detecta referência ou comando de voz"| P1["Aba Palavra"]
+    R -->|"Detecta letra da música carregada"| W1["Aba Louvor"]
+
+    subgraph Biblia["Inteligência de Palavra"]
+        B1["BibleReferenceParser (66 livros · abreviações · números por extenso 1..176 · memória 3 etapas)"]
+        B2["BibleVoiceCommandParser ('próximo versículo', 'volta um' · bloqueia negações e narrativas)"]
+        B3["BibleReadingTracker (F9 Backstage: fim da leitura → F9 ON + prepara v+1; se continuar lendo → F9 OFF)"]
+        B4["Guarda de Limite (ChapterLimitUnknown impede inventar versículo fora do capítulo)"]
+        B5["BiblePreviewService (assíncrono com descarte de resposta obsoleta)"]
+        B6["Preview Fiel (LocalJsonBibleTextProvider) ≠ Consulta Separada (Bíblia Livre · CC BY 3.0 BR)"]
+        B7["Detecção de Versão (explícita falada + BibleVersionDetector por leitura quando há catálogos)"]
+    end
+
+    P1 --> Biblia
+    W1 -->|"Se veio da Palavra e há ID real retido"| RE["Reabre música no Holyrics (ShowLyrics com id real)"]
+```
+
+### Auto-avanço de Versículos com Delay de Leitura Contínua e Backstage via F9 (`BibleReadingTracker`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> LendoAtual: Referência aberta (v visível)
+    LendoAtual --> LendoAtual: Leitura parcial ou anúncio de referência
+    LendoAtual --> JanelaContinua: Fim da leitura de v → ShowVerse(v+1) visível (delay 2,5 s sem piscar F9)
+    LendoAtual --> FimCapituloF9: Último versículo do capítulo concluído (SetF9=true sem fabricar v+1)
+    JanelaContinua --> LendoAtual: Pastor continua lendo v+1 dentro de 2,5 s (mantém visível sem F9)
+    JanelaContinua --> BackstageF9: Pastor comenta outro assunto (>= 1,2 s) ou pausa (>= 2,5 s) → SetF9=true
+    BackstageF9 --> BackstageF9: Explicação / outro assunto (igreja limpa, retorno do pastor vê v+1)
+    BackstageF9 --> LendoAtual: Pastor retoma leitura de v+1 → SetF9=false (revela instantaneamente)
+    BackstageF9 --> LendoAtual: Nova referência explícita, comando de voz ou clique manual (revela novo alvo)
+```
+
+> **Observação de validação no Holyrics ao vivo:** o comportamento de manter `F9` oculto na tela da igreja (enquanto permanece visível no retorno/backstage do pastor) ao chamar `SetF9(true)` seguido de `ShowVerse(v+1)` depende da versão/configuração do Holyrics instalado e deve ser validado no primeiro teste real com o projetor.
 
 ---
 
-## 4. Legado da Fase 0 (Python)
+## 4. Auditoria Local por Evento e Assertividade Honesta
 
-As pastas [`src/agente_multimidia/`](../src/agente_multimidia/), [`scripts/`](../scripts/) e os arquivos `tests/test_*.py` correspondem à **Fase 0** (protótipo inicial e benchmarks de STT que compararam Deepgram Nova-2/Nova-3, Deepgram Whisper-Large e Whisper local em gravações reais de culto).
+```mermaid
+flowchart LR
+    E1["Whisper Chunk (#corr)"] --> REC["EventAuditRecorder (opt-in · isolamento de falhas I/O)"]
+    E2["Slide / Versículo / F9 / Modo (#corr)"] --> REC
+    REC --> SAN["Sanitização (remove token= / Bearer / api_key · zero áudio)"]
+    SAN --> DISK["NDJSON Local (%AppData%/LyricMind/logs/events/<eventId>.jsonl)"]
+    DISK --> REP["Setup → Relatório Pós-Culto"]
+    OP["Operador julga linha do tempo (Acerto / Erro / Omissão)"] --> EVAL["<eventId>.eval.json"]
+    EVAL --> REP
+    REP --> MET["Assertividade = Acertos / Avaliados (separada da similaridade do algoritmo)"]
+```
 
-Esses arquivos foram preservados temporariamente para referência e reprodutibilidade dos experimentos da Fase 0.
+| Conceito | O que representa no LyricMind |
+| :--- | :--- |
+| **Similaridade do algoritmo** | Pontuação matemática interna do `SlideTracker` — **nunca** exibida como taxa de acerto. |
+| **Assertividade avaliada** | Calculada **somente** após julgamento humano (`✓ Acerto`, `✗ Erro`, `⊘ Omissão`), com denominador e não avaliados explícitos. |
+| **Enviado (sem retorno)** | Comando HTTP 200 aceito pelo Holyrics em métodos documentados sem retorno (`ShowVerse`, `ActionNext`, `ShowLyrics`, `SetF9`) — distinto de `Simulado (SHADOW)` e `Confirmado` (leitura de retorno). |
 
 ---
 
-## 5. Próximas Etapas Arquiteturais
+## 5. Integração HTTP com Holyrics API Server
 
-1. **Validação em campo com Holyrics API Server real:** confirmar payloads exatos (`ActionGoToIndex`, `SetF9`, `ShowVerse`, `GetCurrentPresentation`) na versão instalada na cabine.
-2. **Integração P1 na UI:** conectar `GetSongs` + `SongIdentifier` + confirmação de 1 clique (e cadastro opcional via `CreateSong` para quem tiver *Holyrics Plan* + permissão avançada de script).
-3. **Provedores plugáveis adicionais:** implementações C# de `ISttProvider` para Groq/Deepgram (para máquinas sem GPU/Apple Silicon) e adaptadores futuros de `IProjectionController` (Spresenter MIDI, ProPresenter, OpenLP).
+| Ação Holyrics | Uso no LyricMind | Tipo / Observação |
+| :--- | :--- | :--- |
+| `GetCurrentPresentation` | Teste de conexão + sincronização automática a cada 2,5 s | Somente leitura (`include_slides=true` em músicas; indisponível em versículos) |
+| `GetSong` | Fallback de slides e abertura a partir da busca (`{"id": "..."}`) | Somente leitura |
+| `SearchLyrics` | Busca manual de louvores por título/trecho (`{"text": "...", "lyrics": true}`) | Somente leitura (v2.19.0+) |
+| `ShowLyrics` | Abrir música pesquisada e reabrir música retida ao voltar da Palavra | Escrita (bloqueada em `SHADOW` / Pausa; sem retorno) |
+| `ActionNext` / `ActionPrevious` / `ActionGoToIndex` | Navegação de slides (índice 0-based) | Escrita (bloqueada em `SHADOW` / Pausa; sem retorno) |
+| `SetF9` | Ocultar/mostrar texto mantendo o slide | Escrita (bloqueada em `SHADOW` / Pausa; sem retorno) |
+| `ShowVerse` | Projeção de referência bíblica na versão selecionada | Escrita (bloqueada em `SHADOW` / Pausa; sem retorno) |
+
+> **Limitação conhecida da API do Holyrics:** a documentação oficial não expõe um endpoint para baixar a playlist/repertório configurado do culto do dia; por isso, a aba Louvor exibe o **Repertório da Sessão** (músicas abertas/sincronizadas naquela sessão) junto da busca direta via `SearchLyrics`.
+
+---
+
+## 6. Topologia de Rede Recomendada na Igreja
+
+```mermaid
+flowchart LR
+    M["Mesa de Som / vMix"] -->|"NDI Virtual Input ou USB"| LM["Mac / PC com LyricMind (Whisper.net 100% offline)"]
+    LM -->|"HTTP JSON LAN (ex.: :8091)"| HL["PC da Cabine com Holyrics (API Server)"]
+    HL -->|"HDMI / NDI"| T["Telão / Projeção da Igreja"]
+```
+
+---
+
+## 7. Camadas do Projeto (.NET 10)
+
+- **`src/AgenteMultimidia.Core`**: núcleo sem dependência de UI ou SO — `Alignment/` (`TextNormalizer`, `SlideTracker`), `Bible/` (`BibleCanon`, `BibleReferenceParser`, `BibleVoiceCommandParser`, `BiblePreviewService`, `BibleVersionDetector`), `Orchestration/` (`LiveProjectionRunner`, `ServiceModeRouter`), `Audit/` (`AuditModels`, `EventAuditRecorder`), `Appearance/` (`ThemePreferenceController`) e `Discovery/`.
+- **`src/AgenteMultimidia.Infrastructure`**: `Audio/SoundFlowAudioCapture`, `Stt/NativeWhisperSession` + `TranscriptDeltaExtractor` + `HardwareAdvisor`, `Projection/HolyricsClient`, `Bible/LocalJsonBibleTextProvider` + `LocalConsultationBibleProvider` e `Persistence/JsonSettingsStore` + `JsonlEventAuditStore`.
+- **`src/AgenteMultimidia.Desktop`**: interface Avalonia UI `12.2.2` com operação limpa (**Louvor** e **Palavra** exclusivamente ao vivo/`SHADOW`, **Áudio global** e **switch Claro/Escuro** no topo) e **Setup** em menu lateral (**Conexões & Áudio**, **Testes & Simulação** autossuficiente e **Relatório Pós-Culto**).
+- **`tests/AgenteMultimidia.Core.Tests`**: suíte determinística com mocks HTTP, relógio controlado e dados sintéticos (sem tocar credenciais ou API real).

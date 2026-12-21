@@ -381,4 +381,93 @@ public sealed class SlideTrackerTests
         Assert.Equal(AlignmentAction.Jump, backToChorus.Action);
         Assert.Equal(12, backToChorus.TargetIndex); // Refrão mais próximo (distância 2 à frente vs 3 atrás)
     }
+
+    [Fact]
+    public void Update_PenultimateAnticipation_HoldsMidSlideAndAdvancesRightBeforeFinalWord()
+    {
+        Song demoSong = new("demo-ant", "Cântico de Demonstração", "", [
+            new Slide(0, "Ao romper da nova aurora\nErgue-se a nossa voz em paz\nCada passo em Teu caminho\nForça e esperança traz", "Verso 1"),
+            new Slide(1, "Mesmo quando o vento sopra\nFirme está o nosso altar\nTua luz acende o dia\nE nos guia ao caminhar", "Verso 2"),
+            new Slide(2, "Toda honra e gratidão\nCantaremos sem cessar", "Refrão")
+        ]);
+
+        SlideTracker tracker = new(demoSong, new SlideTrackerOptions { EnableAnticipation = true, CooldownSeconds = 1.25 });
+
+        // Linhas 1, 2 e 3: nunca antecipa no meio do slide
+        Assert.Equal(AlignmentAction.Hold, tracker.Update(new TranscriptChunk("ao romper da nova aurora ergue se a nossa voz em paz", 1.0)).Action);
+        Assert.Equal(AlignmentAction.Hold, tracker.Update(new TranscriptChunk("cada passo em teu caminho", 2.5)).Action);
+        Assert.Equal(0, tracker.CurrentIndex);
+
+        // Penúltima cláusula ("força e esperança", 1 palavra antes de "traz") -> antecipa com precisão!
+        AlignmentDecision penult = tracker.Update(new TranscriptChunk("forca e esperanca", 3.6));
+        Assert.Equal(AlignmentAction.Advance, penult.Action);
+        Assert.Equal(1, penult.TargetIndex);
+
+        // Slide 1: segura nas linhas 1..3 e antecipa em "e nos guia ao" / "guia ao"
+        Assert.Equal(AlignmentAction.Hold, tracker.Update(new TranscriptChunk("mesmo quando o vento sopra firme esta o nosso altar", 5.5)).Action);
+        Assert.Equal(AlignmentAction.Hold, tracker.Update(new TranscriptChunk("tua luz acende o dia", 7.0)).Action);
+        AlignmentDecision penult2 = tracker.Update(new TranscriptChunk("e nos guia ao", 8.2));
+        Assert.Equal(AlignmentAction.Advance, penult2.Action);
+        Assert.Equal(2, penult2.TargetIndex);
+    }
+
+    [Fact]
+    public void Update_PenultimateAnticipation_DoesNotFireOnRepeatedMidSlidePhraseOrShortSlide()
+    {
+        // Slide com frase repetida no meio (mesma penúltima cláusula aparece na linha 1) -> NÃO antecipa na linha 1!
+        Song repeatedPenult = new("rep-penult", "Repetida", "", [
+            new Slide(0, "Te adorar ó Rei eterno\nCom todo nosso coração\nTe adorar ó Rei aqui", "Verso 1"),
+            new Slide(1, "Santo és Tu Senhor", "Refrão")
+        ]);
+
+        SlideTracker tracker = new(repeatedPenult, new SlideTrackerOptions { EnableAnticipation = true, CooldownSeconds = 1.25 });
+        AlignmentDecision line1 = tracker.Update(new TranscriptChunk("te adorar o rei eterno", 1.0));
+        Assert.Equal(AlignmentAction.Hold, line1.Action);
+        Assert.Equal(0, tracker.CurrentIndex);
+    }
+
+    [Fact]
+    public void Update_BackwardOpeningFastPath_ReturnsInSingleChunkOnUniqueOpening_WithoutReopeningTailOscillation()
+    {
+        Song demoSong = new("demo-back", "Cântico de Demonstração", "", [
+            new Slide(0, "Ao romper da nova aurora\nErgue-se a nossa voz em paz\nCada passo em Teu caminho\nForça e esperança traz", "Verso 1"),
+            new Slide(1, "Mesmo quando o vento sopra\nFirme está o nosso altar\nTua luz acende o dia\nE nos guia ao caminhar", "Verso 2"),
+            new Slide(2, "Toda honra e gratidão\nCantaremos sem cessar", "Refrão"),
+            new Slide(3, "Tua graça nos sustenta\nE renova o nosso lar", "Refrão 2")
+        ]);
+
+        SlideTracker tracker = new(demoSong, new SlideTrackerOptions { EnableAnticipation = true, CooldownSeconds = 1.25 });
+
+        // Avança do slide 0 para o slide 1 no fim da estrofe
+        tracker.Update(new TranscriptChunk("ao romper da nova aurora ergue se a nossa voz em paz", 1.0));
+        AlignmentDecision adv01 = tracker.Update(new TranscriptChunk("cada passo em teu caminho forca e esperanca", 2.5));
+        Assert.Equal(AlignmentAction.Advance, adv01.Action);
+        Assert.Equal(1, tracker.CurrentIndex);
+
+        // Eco atrasado da cauda do slide 0 logo após cooldown -> NÃO pode puxar de volta ao slide 0!
+        AlignmentDecision laggingTail = tracker.Update(new TranscriptChunk("forca e esperanca traz", 4.0));
+        Assert.Equal(AlignmentAction.Hold, laggingTail.Action);
+        Assert.Equal(1, tracker.CurrentIndex);
+
+        // Agora o ministro RECOMEÇA o slide 0 pelas 4 primeiras palavras ("ao romper da nova") -> volta em 1 único chunk!
+        AlignmentDecision fastBack = tracker.Update(new TranscriptChunk("ao romper da nova aurora", 5.5));
+        Assert.Equal(AlignmentAction.Jump, fastBack.Action);
+        Assert.Equal(0, fastBack.TargetIndex);
+        Assert.Contains("Retorno rápido", fastBack.Reason);
+
+        // Estando no slide 3, volta rapidamente ao início do slide 1 com apenas 4 palavras (mesmo com 1 leve variação)
+        tracker.SetCurrentIndex(3, 8.0);
+        tracker.ResetWindow();
+        AlignmentDecision fastBack1 = tracker.Update(new TranscriptChunk("mesmo quando o vento", 10.0));
+        Assert.Equal(AlignmentAction.Jump, fastBack1.Action);
+        Assert.Equal(1, fastBack1.TargetIndex);
+
+        // Caso real crítico: janela CHEIA com palavras do slide atual (slide 1) quando o cantor volta ao slide 0
+        // com 6 palavras ("ao romper da nova aurora ergue se") -> DEVE voltar em 1 único chunk, sem ficar preso em Hold!
+        tracker.Update(new TranscriptChunk("mesmo quando o vento sopra firme esta o nosso altar tua luz acende o dia", 12.0));
+        AlignmentDecision fastBackMidWindow = tracker.Update(new TranscriptChunk("ao romper da nova aurora ergue se", 14.0));
+        Assert.Equal(AlignmentAction.Jump, fastBackMidWindow.Action);
+        Assert.Equal(0, fastBackMidWindow.TargetIndex);
+        Assert.Contains("Retorno rápido", fastBackMidWindow.Reason);
+    }
 }

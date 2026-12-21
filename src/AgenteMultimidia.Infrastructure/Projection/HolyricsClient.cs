@@ -23,6 +23,15 @@ public sealed record HolyricsConnectionResult(
     string Summary,
     string? DiagnosticDetail = null);
 
+public sealed record HolyricsSongSummary(
+    string Id,
+    string Title,
+    string Artist = "")
+{
+    public string DisplayLabel => string.IsNullOrWhiteSpace(Artist) ? Title : $"{Title} · {Artist}";
+    public override string ToString() => DisplayLabel;
+}
+
 /// <summary>
 /// Cliente HTTP para o Holyrics API Server local (Arquivo > Configurações > API Server).
 /// Referência: https://github.com/holyrics/API-Server
@@ -341,6 +350,74 @@ public sealed partial class HolyricsClient : IProjectionController
 
         (IReadOnlyList<Slide> slides, _, _) = ExtractSlides(root);
         return new Song(id, title, artist, slides);
+    }
+
+    /// <summary>
+    /// Pesquisa músicas na base do Holyrics por título e/ou trecho da letra.
+    /// Documentação oficial (README #searchlyrics): POST /api/SearchLyrics (v2.19.0+)
+    /// com payload {"text": "...", "lyrics": true|false}.
+    /// </summary>
+    public async Task<IReadOnlyList<HolyricsSongSummary>> SearchSongsAsync(
+        string query,
+        bool searchInLyrics = true,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return [];
+        }
+
+        string? raw = await SendAsync(
+            "SearchLyrics",
+            new { text = query.Trim(), lyrics = searchInLyrics },
+            mutating: false,
+            cancellationToken).ConfigureAwait(false);
+
+        if (string.IsNullOrWhiteSpace(raw) || TryDetectApiError(raw, out _))
+        {
+            return [];
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(raw);
+        JsonElement listElement;
+        if (doc.RootElement.TryGetProperty("data", out JsonElement data) && data.ValueKind == JsonValueKind.Array)
+        {
+            listElement = data;
+        }
+        else if (doc.RootElement.ValueKind == JsonValueKind.Array)
+        {
+            listElement = doc.RootElement;
+        }
+        else
+        {
+            return [];
+        }
+
+        List<HolyricsSongSummary> results = [];
+        HashSet<string> seenIds = new(StringComparer.Ordinal);
+        foreach (JsonElement item in listElement.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            string? id = TryGetString(item, "id") ?? TryGetString(item, "song_id");
+            string? title = TryGetString(item, "title") ?? TryGetString(item, "name");
+            if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(title) || !seenIds.Add(id))
+            {
+                continue;
+            }
+
+            string artist = TryGetString(item, "artist") ?? string.Empty;
+            results.Add(new HolyricsSongSummary(id, title.Trim(), artist.Trim()));
+            if (results.Count >= 20)
+            {
+                break;
+            }
+        }
+
+        return results;
     }
 
     public Task NextSlideAsync(CancellationToken cancellationToken = default) =>

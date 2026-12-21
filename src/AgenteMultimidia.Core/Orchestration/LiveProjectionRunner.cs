@@ -14,7 +14,10 @@ public enum BibleProjectionStatus
     BoundaryReached,
     ChapterLimitUnknown,
     SimulatedShadow,
-    ProjectedLive
+    ProjectedLive,
+    StagedHiddenNext,
+    RevealedStaged,
+    HiddenEndOfChapter
 }
 
 public sealed record BibleProjectionResult(
@@ -23,12 +26,14 @@ public sealed record BibleProjectionResult(
     string? ContextBook,
     int? ContextChapter,
     BibleVoiceCommand? NavigationCommand = null,
-    string? Note = null);
+    string? Note = null,
+    BibleReadingAction? ReadingAction = null);
 
 public sealed class LiveProjectionRunner
 {
     private readonly IProjectionController _controller;
     private readonly IBibleTextProvider? _bibleTextProvider;
+    private readonly IBibleConsultationProvider? _bibleReadingFallbackProvider;
     private readonly SemaphoreSlim _bibleGate = new(1, 1);
     private SlideTrackerOptions _options;
     private string? _lastAutoBibleKey;
@@ -41,21 +46,29 @@ public sealed class LiveProjectionRunner
         IProjectionController controller,
         SlideTrackerOptions? options = null,
         BibleReferenceParser? bibleParser = null,
-        IBibleTextProvider? bibleTextProvider = null)
+        IBibleTextProvider? bibleTextProvider = null,
+        IBibleConsultationProvider? bibleReadingFallbackProvider = null,
+        BibleReadingOptions? bibleReadingOptions = null)
     {
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         _options = options ?? new SlideTrackerOptions();
         BibleParser = bibleParser ?? new BibleReferenceParser();
         _bibleTextProvider = bibleTextProvider;
+        _bibleReadingFallbackProvider = bibleReadingFallbackProvider;
+        ReadingTracker = new BibleReadingTracker(bibleReadingOptions);
     }
 
     public SlideTracker? Tracker { get; private set; }
     public BibleReferenceParser BibleParser { get; }
+    public BibleReadingTracker ReadingTracker { get; }
     public BibleReference? CurrentBibleReference { get; private set; }
     public bool IsPaused { get; private set; }
     public bool ShadowMode => _controller.ShadowMode;
     public bool IsTextHidden { get; private set; }
+    public bool IsBibleStagedHidden => ReadingTracker.IsStagedHidden && IsTextHidden;
     public bool AutoHideInstrumental { get; set; } = true;
+    public bool AutoAdvanceBibleReading { get; set; } = true;
+    public bool AllowConsultationForBibleReading { get; set; } = true;
     public double InstrumentalHideSeconds { get; set; } = 10.0;
     public double VocalPresenceConfidence { get; set; } = 0.48;
     public double BibleDuplicateCooldownSeconds { get; set; } = 8.0;
@@ -94,6 +107,7 @@ public sealed class LiveProjectionRunner
         _lastAutoNavSignature = null;
         _consecutiveModerateVocalHits = 0;
         Tracker?.ResetTiming();
+        ReadingTracker.Reset();
     }
 
     public async Task SetTextHiddenAsync(bool hidden, CancellationToken cancellationToken = default)
@@ -106,6 +120,13 @@ public sealed class LiveProjectionRunner
         // Só atualiza o estado local APÓS o envio ao controlador concluir com sucesso.
         await _controller.SetTextHiddenAsync(hidden, cancellationToken).ConfigureAwait(false);
         IsTextHidden = hidden;
+
+        // Se o operador revelou manualmente um versículo preparado em backstage, promove-o para leitura ativa.
+        if (!hidden && ReadingTracker.IsStagedHidden)
+        {
+            double ts = _lastObservedTimestampSeconds > -1e8 ? _lastObservedTimestampSeconds : 0.0;
+            ReadingTracker.PromoteStagedToReading(ts);
+        }
     }
 
     public async Task OnSilenceTickAsync(double timestampSeconds, CancellationToken cancellationToken = default)
@@ -291,6 +312,7 @@ public sealed class LiveProjectionRunner
         _lastAutoNavSignature = null;
         double ts = timestampSeconds ?? (_lastObservedTimestampSeconds > -1e8 ? _lastObservedTimestampSeconds : 0.0);
         BibleParser.SetContext(reference.Book, reference.Chapter, ts);
+        ReadingTracker.StartReading(reference, ts);
     }
 
     /// <summary>
@@ -357,12 +379,17 @@ public sealed class LiveProjectionRunner
             }
 
             await _controller.ShowVerseAsync(targetRef, cancellationToken).ConfigureAwait(false);
+            if (IsBibleStagedHidden)
+            {
+                await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+            }
 
             double ts = timestampSeconds ?? (_lastObservedTimestampSeconds > -1e8 ? _lastObservedTimestampSeconds : 0.0);
             CurrentBibleReference = targetRef;
             _lastManualBibleKey = BuildBibleKey(targetRef);
             _lastAutoNavSignature = null;
             BibleParser.SetContext(targetRef.Book, targetRef.Chapter, ts);
+            ReadingTracker.StartReading(targetRef, ts);
 
             return new BibleProjectionResult(
                 _controller.ShadowMode ? BibleProjectionStatus.SimulatedShadow : BibleProjectionStatus.ProjectedLive,
@@ -480,9 +507,14 @@ public sealed class LiveProjectionRunner
 
             // Só confirma referência e deduplicação APÓS o envio ao controlador concluir com sucesso.
             await _controller.ShowVerseAsync(targetRef, cancellationToken).ConfigureAwait(false);
+            if (IsBibleStagedHidden)
+            {
+                await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+            }
 
             CurrentBibleReference = targetRef;
             BibleParser.SetContext(targetRef.Book, targetRef.Chapter, timestampSeconds);
+            ReadingTracker.StartReading(targetRef, timestampSeconds);
             _lastAutoNavSignature = navSignature;
             _lastAutoNavSeconds = timestampSeconds;
             _lastAutoBibleKey = BuildBibleKey(targetRef);
@@ -533,6 +565,7 @@ public sealed class LiveProjectionRunner
             if (!autoProject)
             {
                 CurrentBibleReference = resolved;
+                ReadingTracker.StartReading(resolved, -1e9);
                 _lastAutoNavSignature = null;
                 return new BibleProjectionResult(
                     BibleProjectionStatus.DetectedOnly,
@@ -574,8 +607,13 @@ public sealed class LiveProjectionRunner
 
             // Só grava a referência ativa e a deduplicação APÓS o envio bem-sucedido para não suprimir retry em caso de falha
             await _controller.ShowVerseAsync(resolved, cancellationToken).ConfigureAwait(false);
+            if (IsBibleStagedHidden)
+            {
+                await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+            }
 
             CurrentBibleReference = resolved;
+            ReadingTracker.StartReading(resolved, timestampSeconds);
             _lastAutoBibleKey = key;
             _lastAutoBibleProjectionSeconds = timestampSeconds;
             _lastManualBibleKey = null;
@@ -689,6 +727,340 @@ public sealed class LiveProjectionRunner
                 IsImplicitVerseOne: false),
             null,
             note);
+    }
+
+    public Task<BibleProjectionResult> OnBibleReadingTranscriptAsync(
+        string spokenDelta,
+        double timestampSeconds,
+        string bibleVersion,
+        CancellationToken cancellationToken = default) =>
+        OnBibleReadingTranscriptAsync(spokenDelta, fullWindowText: null, timestampSeconds, bibleVersion, cancellationToken);
+
+    /// <summary>
+    /// Reavalia a leitura acumulada durante silêncio/pausa do pastor (ex.: fim de versículo seguido de pausa).
+    /// </summary>
+    public Task<BibleProjectionResult> OnBibleSilenceTickAsync(
+        double timestampSeconds,
+        string bibleVersion,
+        CancellationToken cancellationToken = default) =>
+        OnBibleReadingTranscriptAsync(spokenDelta: string.Empty, fullWindowText: null, timestampSeconds, bibleVersion, cancellationToken);
+
+    /// <summary>
+    /// Acompanha a leitura falada do versículo ativo e executa o fluxo automático de backstage via F9:
+    /// 1) Fim da leitura do versículo atual -> F9 ON (oculta para a igreja) + ShowVerse(v+1) no backstage.
+    /// 2) Se o pastor continuar lendo v+1 -> F9 OFF (revela para a igreja).
+    /// 3) Se o pastor comentar/explicar -> mantém F9 ON (tela da igreja limpa).
+    /// </summary>
+    public async Task<BibleProjectionResult> OnBibleReadingTranscriptAsync(
+        string spokenDelta,
+        string? fullWindowText,
+        double timestampSeconds,
+        string bibleVersion,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AutoAdvanceBibleReading || IsPaused)
+        {
+            return new BibleProjectionResult(
+                BibleProjectionStatus.Ignored,
+                CurrentBibleReference,
+                BibleParser.LastBook,
+                BibleParser.LastChapter);
+        }
+
+        await _bibleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!AutoAdvanceBibleReading || IsPaused || CurrentBibleReference is null)
+            {
+                return new BibleProjectionResult(
+                    BibleProjectionStatus.Ignored,
+                    CurrentBibleReference,
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter);
+            }
+
+            if (_lastObservedTimestampSeconds > -1e8 && timestampSeconds < _lastObservedTimestampSeconds)
+            {
+                ReadingTracker.Reset();
+            }
+
+            _lastObservedTimestampSeconds = timestampSeconds;
+
+            BibleReference activeRef = CurrentBibleReference with
+            {
+                Version = string.IsNullOrWhiteSpace(bibleVersion) ? CurrentBibleReference.Version : bibleVersion
+            };
+
+            bool skipNextLookup = ReadingTracker.Stage is BibleReadingStage.StagedHiddenNext or BibleReadingStage.GraceNextVisible;
+            BibleReadingContext? context = await ResolveReadingContextAsync(
+                activeRef,
+                skipNextLookup,
+                cancellationToken).ConfigureAwait(false);
+
+            if (context is null)
+            {
+                return new BibleProjectionResult(
+                    BibleProjectionStatus.Ignored,
+                    CurrentBibleReference,
+                    BibleParser.LastBook,
+                    BibleParser.LastChapter);
+            }
+
+            BibleReadingTrackerState preState = ReadingTracker.CaptureState();
+            BibleReadingDecision decision = string.IsNullOrWhiteSpace(spokenDelta) && string.IsNullOrWhiteSpace(fullWindowText)
+                ? ReadingTracker.EvaluateSilence(timestampSeconds, context)
+                : ReadingTracker.Update(spokenDelta, timestampSeconds, context, fullWindowText);
+
+            try
+            {
+                switch (decision.Action)
+                {
+                    case BibleReadingAction.AdvanceGraceVisible when decision.TargetReference is not null:
+                    {
+                        await _controller.ShowVerseAsync(decision.TargetReference, cancellationToken).ConfigureAwait(false);
+                        if (IsTextHidden)
+                        {
+                            await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                        }
+
+                        CurrentBibleReference = decision.TargetReference;
+                        BibleParser.SetContext(decision.TargetReference.Book, decision.TargetReference.Chapter, timestampSeconds);
+                        _lastAutoBibleKey = BuildBibleKey(decision.TargetReference);
+                        _lastAutoBibleProjectionSeconds = timestampSeconds;
+                        _lastManualBibleKey = null;
+
+                        return new BibleProjectionResult(
+                            _controller.ShadowMode ? BibleProjectionStatus.SimulatedShadow : BibleProjectionStatus.ProjectedLive,
+                            decision.TargetReference,
+                            BibleParser.LastBook,
+                            BibleParser.LastChapter,
+                            Note: decision.Reason,
+                            ReadingAction: decision.Action);
+                    }
+
+                    case BibleReadingAction.HideGraceToBackstage:
+                    {
+                        await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
+                        BibleReference target = decision.TargetReference ?? CurrentBibleReference;
+
+                        return new BibleProjectionResult(
+                            BibleProjectionStatus.StagedHiddenNext,
+                            target,
+                            BibleParser.LastBook,
+                            BibleParser.LastChapter,
+                            Note: decision.Reason,
+                            ReadingAction: decision.Action);
+                    }
+
+                    case BibleReadingAction.StageNextHidden when decision.TargetReference is not null:
+                    {
+                        await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
+                        await _controller.ShowVerseAsync(decision.TargetReference, cancellationToken).ConfigureAwait(false);
+
+                        CurrentBibleReference = decision.TargetReference;
+                        BibleParser.SetContext(decision.TargetReference.Book, decision.TargetReference.Chapter, timestampSeconds);
+                        _lastAutoBibleKey = BuildBibleKey(decision.TargetReference);
+                        _lastAutoBibleProjectionSeconds = timestampSeconds;
+                        _lastManualBibleKey = null;
+
+                        return new BibleProjectionResult(
+                            BibleProjectionStatus.StagedHiddenNext,
+                            decision.TargetReference,
+                            BibleParser.LastBook,
+                            BibleParser.LastChapter,
+                            Note: decision.Reason,
+                            ReadingAction: decision.Action);
+                    }
+
+                    case BibleReadingAction.AdvanceVisible when decision.TargetReference is not null:
+                    {
+                        await _controller.ShowVerseAsync(decision.TargetReference, cancellationToken).ConfigureAwait(false);
+                        if (IsTextHidden)
+                        {
+                            await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                        }
+
+                        CurrentBibleReference = decision.TargetReference;
+                        BibleParser.SetContext(decision.TargetReference.Book, decision.TargetReference.Chapter, timestampSeconds);
+                        _lastAutoBibleKey = BuildBibleKey(decision.TargetReference);
+                        _lastAutoBibleProjectionSeconds = timestampSeconds;
+                        _lastManualBibleKey = null;
+
+                        return new BibleProjectionResult(
+                            _controller.ShadowMode ? BibleProjectionStatus.SimulatedShadow : BibleProjectionStatus.ProjectedLive,
+                            decision.TargetReference,
+                            BibleParser.LastBook,
+                            BibleParser.LastChapter,
+                            Note: decision.Reason,
+                            ReadingAction: decision.Action);
+                    }
+
+                    case BibleReadingAction.RevealStagedVerse when decision.TargetReference is not null:
+                    {
+                        await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                        CurrentBibleReference = decision.TargetReference;
+                        BibleParser.SetContext(decision.TargetReference.Book, decision.TargetReference.Chapter, timestampSeconds);
+
+                        return new BibleProjectionResult(
+                            BibleProjectionStatus.RevealedStaged,
+                            decision.TargetReference,
+                            BibleParser.LastBook,
+                            BibleParser.LastChapter,
+                            Note: decision.Reason,
+                            ReadingAction: decision.Action);
+                    }
+
+                    case BibleReadingAction.HideAtEndOfChapter:
+                    {
+                        await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
+
+                        return new BibleProjectionResult(
+                            BibleProjectionStatus.HiddenEndOfChapter,
+                            decision.TargetReference ?? CurrentBibleReference,
+                            BibleParser.LastBook,
+                            BibleParser.LastChapter,
+                            Note: decision.Reason,
+                            ReadingAction: decision.Action);
+                    }
+
+                    default:
+                        return new BibleProjectionResult(
+                            BibleProjectionStatus.Ignored,
+                            CurrentBibleReference,
+                            BibleParser.LastBook,
+                            BibleParser.LastChapter,
+                            Note: decision.Reason,
+                            ReadingAction: decision.Action);
+                }
+            }
+            catch
+            {
+                ReadingTracker.RestoreState(preState);
+                throw;
+            }
+        }
+        finally
+        {
+            _bibleGate.Release();
+        }
+    }
+
+    private async Task<BibleReadingContext?> ResolveReadingContextAsync(
+        BibleReference activeRef,
+        bool isStagedHidden,
+        CancellationToken cancellationToken)
+    {
+        string version = string.IsNullOrWhiteSpace(activeRef.Version) ? "ARA" : activeRef.Version.Trim().ToUpperInvariant();
+        BibleReference normalized = activeRef with { Version = version };
+        int nextVerseNumber = (normalized.VerseEnd ?? normalized.VerseStart) + 1;
+
+        // 1. Preferência absoluta: base verificada exata da versão selecionada.
+        if (_bibleTextProvider is not null)
+        {
+            try
+            {
+                BibleTextLookupResult cur = await _bibleTextProvider
+                    .GetVerseTextAsync(normalized, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (cur.Status == BibleTextLookupStatus.Found && !string.IsNullOrWhiteSpace(cur.Text))
+                {
+                    BibleReference? nextRef = null;
+                    string? nextText = null;
+                    if (!isStagedHidden)
+                    {
+                        int? maxV = cur.ChapterVerseCount ?? await _bibleTextProvider
+                            .GetChapterVerseCountAsync(normalized.Book, normalized.Chapter, version, cancellationToken)
+                            .ConfigureAwait(false);
+
+                        if (maxV is int chapterMax && nextVerseNumber <= chapterMax)
+                        {
+                            BibleReference candidateNext = new(normalized.Book, normalized.Chapter, nextVerseNumber, null, version, ResolvedFromContext: true);
+                            BibleTextLookupResult nextLookup = await _bibleTextProvider
+                                .GetVerseTextAsync(candidateNext, cancellationToken)
+                                .ConfigureAwait(false);
+
+                            if (nextLookup.Status == BibleTextLookupStatus.Found && !string.IsNullOrWhiteSpace(nextLookup.Text))
+                            {
+                                nextRef = candidateNext;
+                                nextText = nextLookup.Text;
+                            }
+                        }
+                    }
+
+                    return new BibleReadingContext(
+                        normalized,
+                        cur.Text,
+                        nextRef,
+                        nextText,
+                        IsApproximateReference: false,
+                        SourceLabel: cur.SourceName ?? version);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Tenta fallback de consulta abaixo se habilitado.
+            }
+        }
+
+        // 2. Fallback opcional apenas para rastreamento aproximado de leitura (ex.: Bíblia Livre CC BY 3.0 BR),
+        //    preservando integralmente a versão projetada (`version`) enviada ao Holyrics.
+        if (AllowConsultationForBibleReading && _bibleReadingFallbackProvider is not null)
+        {
+            try
+            {
+                BibleConsultationResult curConsult = await _bibleReadingFallbackProvider
+                    .GetConsultationTextAsync(normalized, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (curConsult.Status == BibleTextLookupStatus.Found && !string.IsNullOrWhiteSpace(curConsult.Text))
+                {
+                    BibleReference? nextRef = null;
+                    string? nextText = null;
+                    if (!isStagedHidden)
+                    {
+                        bool withinConsultBounds = curConsult.ConsultationChapterVerseCount is not int maxC
+                            || nextVerseNumber <= maxC;
+                        if (withinConsultBounds)
+                        {
+                            BibleReference candidateNext = new(normalized.Book, normalized.Chapter, nextVerseNumber, null, version, ResolvedFromContext: true);
+                            BibleConsultationResult nextConsult = await _bibleReadingFallbackProvider
+                                .GetConsultationTextAsync(candidateNext, cancellationToken)
+                                .ConfigureAwait(false);
+
+                            if (nextConsult.Status == BibleTextLookupStatus.Found && !string.IsNullOrWhiteSpace(nextConsult.Text))
+                            {
+                                nextRef = candidateNext;
+                                nextText = nextConsult.Text;
+                            }
+                        }
+                    }
+
+                    string label = curConsult.Metadata?.TranslationName ?? "Bíblia Livre (consulta)";
+                    return new BibleReadingContext(
+                        normalized,
+                        curConsult.Text,
+                        nextRef,
+                        nextText,
+                        IsApproximateReference: true,
+                        SourceLabel: label);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        return null;
     }
 
     private static string BuildBibleKey(BibleReference reference) =>

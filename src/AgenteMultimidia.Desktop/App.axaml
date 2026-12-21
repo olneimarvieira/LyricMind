@@ -1,7 +1,7 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="AgenteMultimidia.Desktop.App"
-             RequestedThemeVariant="Dark">
+             RequestedThemeVariant="Default">
 
   <Application.Resources>
     <ResourceDictionary>
@@ -92,6 +92,15 @@
       <Setter Property="BorderBrush" Value="{DynamicResource BorderStrong}" />
       <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
       <Setter Property="CornerRadius" Value="8" />
+    </Style>
+
+    <Style Selector="ToggleSwitch.theme-switch">
+      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="MinWidth" Value="0" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="RenderTransform">
+        <ScaleTransform ScaleX="0.82" ScaleY="0.82" />
+      </Setter>
     </Style>
   </Application.Styles>
 </Application>

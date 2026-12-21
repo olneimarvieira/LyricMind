@@ -470,13 +470,34 @@ public sealed partial class ServiceModeRouter
                 // Se houve abertura explícita de livro ("abra no livro de Romanos"), prepara contexto sem navegar
                 TryPrimeBookContext(primaryDelta, timestampSeconds, bibleVersion);
 
-                // Avalia comando vocal contextual de navegação somente sobre `primaryDelta`,
-                // mas valida contra `trimmedFull` para bloquear negações/narrativas divididas entre ticks
+                // Avalia comando vocal contextual de navegação sobre `primaryDelta`,
+                // validando contra `trimmedFull` para bloquear negações/narrativas divididas entre ticks
                 // (ex.: tick 1 "não há" -> tick 2 full="não há próximo versículo", delta="próximo versículo").
-                if (!isRepeatedDelta && BibleVoiceCommandParser.Parse(primaryDelta, trimmedFull) is not null)
+                // Também suporta comando concluído no tick atual quando a palavra final ("versículo"/"verso")
+                // chega no delta após correção do Whisper (ex.: "volta um vento" -> "volta um versículo").
+                string? voiceCommandInput = null;
+                if (!isRepeatedDelta)
+                {
+                    if (BibleVoiceCommandParser.Parse(primaryDelta, trimmedFull) is not null)
+                    {
+                        voiceCommandInput = primaryDelta;
+                    }
+                    else
+                    {
+                        string normDelta = TextNormalizer.Normalize(primaryDelta);
+                        if ((normDelta.Contains("versiculo", StringComparison.Ordinal) || normDelta.Contains("verso", StringComparison.Ordinal))
+                            && !string.IsNullOrWhiteSpace(trimmedFull)
+                            && BibleVoiceCommandParser.Parse(trimmedFull, trimmedFull) is not null)
+                        {
+                            voiceCommandInput = trimmedFull;
+                        }
+                    }
+                }
+
+                if (voiceCommandInput is not null)
                 {
                     BibleProjectionResult navRes = await _runner
-                        .OnBibleVoiceCommandAsync(primaryDelta, timestampSeconds, bibleVersion, trimmedFull, cancellationToken)
+                        .OnBibleVoiceCommandAsync(voiceCommandInput, timestampSeconds, bibleVersion, trimmedFull, cancellationToken)
                         .ConfigureAwait(false);
 
                     if (navRes.Status != BibleProjectionStatus.Ignored)
@@ -695,6 +716,7 @@ public sealed partial class ServiceModeRouter
                             _lastSeenBibleKey = null;
                         }
 
+                        _runner.ReadingTracker.Reset();
                         _runner.Tracker.ResetWindow();
                         _runner.Tracker.SetCurrentIndex(targetSlide, timestampSeconds);
                         AlignmentDecision? decision = await _runner
@@ -711,6 +733,60 @@ public sealed partial class ServiceModeRouter
                                 score,
                                 $"Alternado automaticamente para Louvor (slide {targetSlide + 1})."),
                             Note: $"Alternado automaticamente para Louvor ({_runner.Tracker.Song.Title}).");
+                    }
+                }
+
+                // Acompanha a leitura falada do versículo ativo (fim da leitura -> F9 oculto + prepara v+1 no backstage;
+                // continuação da leitura de v+1 -> F9 visível; comentário/explicação -> mantém F9 oculto).
+                if (!_runner.IsPaused && _runner.AutoAdvanceBibleReading && _runner.CurrentBibleReference is not null && !isRepeatedDelta)
+                {
+                    BibleProjectionResult readingRes = await _runner
+                        .OnBibleReadingTranscriptAsync(primaryDelta, trimmedFull, timestampSeconds, bibleVersion, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (readingRes.Status != BibleProjectionStatus.Ignored)
+                    {
+                        lock (_stateLock)
+                        {
+                            if (_stateVersion != version || Interlocked.Read(ref _remoteEpoch) != epoch)
+                            {
+                                return new ServiceModeRouteResult(
+                                    TargetPhase: _currentPhase,
+                                    ModeChanged: false,
+                                    BibleResult: readingRes,
+                                    Note: "Estado local/remoto atualizado por evento mais recente durante avanço automático da leitura.");
+                            }
+
+                            _consecutiveWorshipHits = 0;
+                            _lastWorshipMatchedSlide = -1;
+                            _lastWorshipEvidenceSignature = null;
+                            if (readingRes.Reference is not null)
+                            {
+                                _lastSeenBibleKey = $"{readingRes.Reference.Formatted}|{readingRes.Reference.Version ?? string.Empty}";
+                            }
+
+                            if (!_runner.ShadowMode
+                                && readingRes.Status is BibleProjectionStatus.ProjectedLive
+                                    or BibleProjectionStatus.StagedHiddenNext
+                                    or BibleProjectionStatus.RevealedStaged)
+                            {
+                                _remotePresentationIsBible = true;
+                                _lastRemoteType = "BIBLE";
+                                _lastRemoteKey = _lastSeenBibleKey;
+                                Interlocked.Increment(ref _remoteEpoch);
+                            }
+
+                            return new ServiceModeRouteResult(
+                                TargetPhase: _currentPhase,
+                                ModeChanged: false,
+                                BibleResult: readingRes,
+                                Note: readingRes.Note);
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(readingRes.Note))
+                    {
+                        return new ServiceModeRouteResult(CurrentPhase, ModeChanged: false, Note: readingRes.Note);
                     }
                 }
 

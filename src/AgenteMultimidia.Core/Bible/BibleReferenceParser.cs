@@ -744,11 +744,59 @@ public sealed partial class BibleReferenceParser
         return end > verseStart && end <= BibleCanon.MaxVerseInBible ? end : null;
     }
 
-    private string ExtractVersion(string normalized)
+    public static string? TryExtractExplicitVersion(string? transcript)
     {
+        if (string.IsNullOrWhiteSpace(transcript))
+        {
+            return null;
+        }
+
+        string normalized = TextNormalizer.Normalize(transcript);
+        if (normalized.Contains("nova versao internacional", StringComparison.Ordinal))
+        {
+            return "NVI";
+        }
+
+        if (normalized.Contains("almeida revista e atualizada", StringComparison.Ordinal)
+            || normalized.Contains("revista e atualizada", StringComparison.Ordinal))
+        {
+            return "ARA";
+        }
+
+        if (normalized.Contains("almeida corrigida fiel", StringComparison.Ordinal)
+            || normalized.Contains("corrigida fiel", StringComparison.Ordinal))
+        {
+            return "ACF";
+        }
+
+        if (normalized.Contains("nova traducao na linguagem de hoje", StringComparison.Ordinal)
+            || normalized.Contains("linguagem de hoje", StringComparison.Ordinal))
+        {
+            return "NTLH";
+        }
+
+        if (normalized.Contains("nova versao transformadora", StringComparison.Ordinal))
+        {
+            return "NVT";
+        }
+
+        if (normalized.Contains("almeida revista e corrigida", StringComparison.Ordinal)
+            || normalized.Contains("revista e corrigida", StringComparison.Ordinal))
+        {
+            return "ARC";
+        }
+
+        if (normalized.Contains("nova almeida atualizada", StringComparison.Ordinal))
+        {
+            return "NAA";
+        }
+
         Match m = VersionRegex().Match(normalized);
-        return m.Success ? m.Groups[1].Value.ToUpperInvariant() : _defaultVersion;
+        return m.Success ? m.Groups[1].Value.ToUpperInvariant() : null;
     }
+
+    private string ExtractVersion(string normalized) =>
+        TryExtractExplicitVersion(normalized) ?? _defaultVersion;
 
     private static Regex BuildFullRefRegex()
     {

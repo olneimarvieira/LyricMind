@@ -237,6 +237,10 @@ public sealed class EventAuditRecorder
         {
             BibleProjectionStatus.ProjectedLive => AuditActionOutcome.SentUnconfirmed,
             BibleProjectionStatus.SimulatedShadow => AuditActionOutcome.SimulatedShadow,
+            BibleProjectionStatus.StagedHiddenNext
+                or BibleProjectionStatus.RevealedStaged
+                or BibleProjectionStatus.HiddenEndOfChapter =>
+                    shadowMode ? AuditActionOutcome.SimulatedShadow : AuditActionOutcome.SentUnconfirmed,
             BibleProjectionStatus.DetectedPaused => AuditActionOutcome.BlockedPaused,
             BibleProjectionStatus.DuplicateSuppressed
                 or BibleProjectionStatus.BoundaryReached
@@ -246,7 +250,13 @@ public sealed class EventAuditRecorder
 
         string actionLabel = result.NavigationCommand is not null
             ? $"VoiceNav:{result.NavigationCommand.Direction}"
-            : result.Status.ToString();
+            : result.Status switch
+            {
+                BibleProjectionStatus.StagedHiddenNext => "AutoStageNext (F9 ON)",
+                BibleProjectionStatus.RevealedStaged => "AutoReveal (F9 OFF)",
+                BibleProjectionStatus.HiddenEndOfChapter => "AutoHideEndOfChapter (F9 ON)",
+                _ => result.Status.ToString()
+            };
 
         return RecordSafeAsync(
             CreateEntry(
@@ -272,6 +282,7 @@ public sealed class EventAuditRecorder
         bool succeeded,
         double? sessionSeconds = null,
         string? detail = null,
+        string phase = "Worship",
         CancellationToken cancellationToken = default)
     {
         AuditActionOutcome outcome = !succeeded
@@ -287,7 +298,7 @@ public sealed class EventAuditRecorder
                 origin,
                 shadowMode,
                 outcome,
-                phase: "Worship",
+                phase: phase,
                 sessionSeconds: sessionSeconds,
                 actionLabel: hidden ? "F9:Hide" : "F9:Show",
                 detail: detail),

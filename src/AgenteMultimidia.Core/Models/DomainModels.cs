@@ -153,7 +153,7 @@ public sealed class AppSettings
 
     public string DefaultBibleVersion { get; set; } = "ARA";
     public bool StartInShadowMode { get; set; } = true;
-    public string Theme { get; set; } = "Escuro";
+    public string Theme { get; set; } = "Sistema";
 
     // Registro local de auditoria por culto/evento (opt-in por padrão; somente texto, sem áudio nem segredos)
     public bool EnableAuditLogging { get; set; }

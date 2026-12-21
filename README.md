@@ -5,7 +5,7 @@
 <h1 align="center">LyricMind</h1>
 
 <p align="center">
-  <strong>Assistente desktop local e multiplataforma (.NET 10 + Avalonia UI) para automação de projeção em cultos ao vivo com foco no Holyrics.</strong>
+  <strong>Assistente desktop local e multiplataforma (.NET 10 + Avalonia UI) para automação e operação assistida de projeção em cultos ao vivo com foco no Holyrics.</strong>
 </p>
 
 <p align="center">
@@ -16,116 +16,89 @@
 
 ## Visão Geral
 
-O **LyricMind** escuta o áudio do culto em tempo real (microfone, interface de áudio ou áudio em rede via **NDI Virtual Input**), transcreve localmente com **Whisper.net** (sem custos por token e sem depender de internet durante o culto) e sincroniza/controla o **Holyrics** via **API Server HTTP local**.
+O **LyricMind** escuta o áudio do culto em tempo real (microfone, interface USB ou áudio em rede via **NDI Virtual Input**), transcreve localmente com **Whisper.net** (custo zero por token e sem depender de internet durante o culto) e sincroniza/controla o **Holyrics** via **API Server HTTP local**.
 
-Ele nasceu para substituir automações baseadas em visão computacional/LLMs contínuos (caras e lentas) por um pipeline leve, orientado a eventos e seguro para operação de cabine:
+### Principais recursos implementados
 
-- **Louvor (Passagem automática de slides):** acompanha o canto em mix completo (*banda + voz*), suporta **Modo Exato** (padrão) ou **Antecipação**, retorno ao refrão, *cooldown* anti-tremor, `HOLD` em momentos espontâneos e **ocultação automática de texto (`F9`)** em pausas instrumentais.
-- **Palavra (Referências bíblicas):** identifica citações bíblicas faladas em português (incluindo memória contextual em duas etapas, ex.: *"Isaías 55"* → *"Versículo 3"*), ignora menções genéricas (*"a Bíblia fala"*) e projeta via `ShowVerse` na versão configurada (`ARA`, `NVI`, `ACF`, `NTLH`, `NVT`).
-- **Operação segura de cabine:** inicia por padrão em **`SHADOW MODE`** (simula na tela sem enviar comandos ao telão) e conta com **Kill-Switch instantâneo (`Espaço`)**.
-- **Arquitetura plugável:** desenhada com interfaces desacopladas (`IAudioSource`, `ISttProvider`, `IProjectionController`) pensando em futura abertura open source e suporte a outros softwares de projeção (ex.: Spresenter, ProPresenter, OpenLP).
+- **Operação limpa separada de testes:** as abas **Louvor** e **Palavra** são dedicadas exclusivamente à operação ao vivo ou em `SHADOW MODE`, enquanto ensaios, música demo, `Replay WAV` e parser ficam isolados em **Setup → Testes & Simulação** com monitor próprio em tempo real.
+- **Controle global no topo:** botão único **`● Ativar Áudio`** (válido para todo o app), switch compacto **Claro/Escuro** (padrão seguindo o sistema operacional), status do **Holyrics**, **`SHADOW MODE`** e **Kill-Switch (`Espaço`)**.
+- **Louvor inteligente (similaridade fuzzy + anti-oscilação):**
+  - Sincronização automática contínua da música ativa no Holyrics (`GetCurrentPresentation`, a cada 2,5 s) + busca manual estilo Holyrics (`SearchLyrics` + `GetSong` + `ShowLyrics`) e **Repertório da Sessão**.
+  - Alinhamento tolerante a palavras trocadas/ausentes pelo STT, **Modo Exato** (padrão), proteção contra oscilação (`4 → 5 → 4`) e saltos espúrios (`3 → 13`), `HOLD` em falas espontâneas, rollback em falha HTTP e **F9 automático** em pausas instrumentais prolongadas.
+- **Palavra completa (voz + busca manual estilo Holyrics):**
+  - Parser PT-BR com números por extenso, memória em 3 etapas (`livro → capítulo → versículo`), comandos contextuais de voz (*"próximo versículo"*, *"volta um"*) com proteção contra frases narrativas/negadas e guarda de limite de capítulo.
+  - Busca manual rápida (`João 3:16`, `Sl 23`) e estruturada (**Livro + Capítulo + Versículo**) + lista limpa de **Versículos Utilizados**.
+  - Reconhecimento de versões faladas (*"na NVI"*, *"Nova Versão Internacional"*, etc.) + detector por leitura (`BibleVersionDetector`) quando houver catálogos locais verificados.
+  - Texto auxiliar opcional da **Bíblia Livre (`porbr2018`, CC BY 3.0 BR)** explicitamente separado do preview fiel da versão projetada ([atribuição](data/bibles/consultation/ATTRIBUTION.md)).
+- **Roteamento automático Louvor ↔ Palavra:** alterna entre modos automaticamente pela fala/canto (com proteção contra eventos remotos obsoletos e reabertura da música no Holyrics via `ShowLyrics` usando o ID real retido).
+- **Auditoria local por evento & Relatório Pós-Culto:** registro NDJSON opt-in (desativado por padrão), agrupado por culto/evento, sem áudio e sem segredos, com linha do tempo correlacionada e avaliação humana de assertividade (**Setup → Relatório Pós-Culto**).
 
 ---
 
 ## Estado Real do Projeto
 
-> Transparência sobre o que já funciona hoje versus o que ainda está em construção.
-
-| Área | Status Atual | Detalhes |
+| Área | Status | Detalhes |
 | :--- | :---: | :--- |
-| **App Desktop (.NET 10 + Avalonia UI 12.2.2)** | ✅ Implementado | Interface com 3 abas (**Louvor**, **Palavra**, **Setup**), tema Escuro/Claro/Sistema e atalhos de teclado. |
-| **Transcrição local offline (`Whisper.net 1.9.1`)** | ✅ Implementado | Download automático sob demanda do modelo `ggml-large-v3-turbo-q5_0.bin` (~547 MB), aceleração Metal (Apple Silicon) e CPU. |
-| **Captura nativa de áudio (`SoundFlow 1.4.2`)** | ✅ Implementado | CoreAudio (macOS) e WASAPI (Windows), seleção de dispositivo real (incl. `NDI Audio`), ganho suave (AGC) e barra VU. |
-| **Alinhamento de slides (`SlideTracker` + `LiveProjectionRunner`)** | ✅ Testado (unitário + replay) | Modo Exato / Antecipação, pulo para refrão, *cooldown*, Kill-Switch e `F9` automático em pausas instrumentais. |
-| **Parser de referências bíblicas (`BibleReferenceParser`)** | ✅ Testado (unitário + mic) | Extração PT-BR com memória de livro/capítulo (TTL) e filtro de menções genéricas. |
-| **Integração HTTP com Holyrics (`HolyricsClient`)** | 🟡 Parcial (testado com mocks) | `TestConnection`, `GetCurrentPresentation` (sync automático a cada 3s + botão `↻ Holyrics`), `GetSong`, `ActionNext/Previous/GoToIndex`, `SetF9`, `ShowVerse`, `CreateSongAsync`. **Ainda requer validação em um Holyrics API Server real.** |
-| **Busca no catálogo + cadastro automático de música nova (P1)** | 🟡 Núcleo pronto / UI pendente | `SongIdentifier`, `LyricsFormatter` e `CreateSongAsync` existem no código e em testes unitários, mas **ainda não estão integrados ao fluxo automático da interface desktop**. |
-| **Provedores STT em nuvem (`Groq`, `Deepgram`) no app Desktop** | ⏳ Planejado | Opções listadas no dropdown de Setup; hoje o motor ativo no Desktop é o `Whisper.net Local`. *(Deepgram foi testado apenas nos scripts Python da Fase 0.)* |
-| **Outros softwares de projeção (Spresenter, ProPresenter, OpenLP)** | ⏳ Planejado | Contrato `IProjectionController` definido; apenas `HolyricsClient` está implementado. |
+| **App Desktop (.NET 10 + Avalonia UI 12.2.2)** | ✅ Implementado | 3 abas principais (**Louvor**, **Palavra**, **Setup** com menu lateral em 3 seções), switch Claro/Escuro (padrão Sistema) e atalhos de cabine. |
+| **Transcrição local offline (`Whisper.net 1.9.1`)** | ✅ Implementado | Modelo `ggml-large-v3-turbo-q5_0.bin` (~547 MB) baixado sob demanda, aceleração Metal (Apple Silicon) e CPU, extração de delta e filtro de alucinações. |
+| **Captura nativa de áudio (`SoundFlow 1.4.2`)** | ✅ Implementado | CoreAudio (macOS) e WASAPI (Windows), seleção de dispositivos reais (`NDI Audio`, USB, Mic), AGC suave e VU. |
+| **Alinhamento de Louvor + F9 (`SlideTracker` + `LiveProjectionRunner`)** | ✅ Testado (unitário + replay) | Tolerância fuzzy de 1 palavra, anti-oscilação, confirmação dupla para saltos distantes, rollback em falha HTTP e F9 instrumental. |
+| **Roteamento Louvor ↔ Palavra (`ServiceModeRouter`)** | ✅ Testado (unitário) | Troca automática com epoch anti-corrida, `ShowLyrics` para reabertura da música retida e respeito a `SHADOW`/Pausa. |
+| **Palavra (Parser + Comandos de Voz + Busca Manual + Versão)** | ✅ Testado (unitário) | 66 livros, busca estilo Holyrics, navegação por voz com guardas, consulta separada Bíblia Livre (CC BY 3.0 BR) e detector de versão. |
+| **Auditoria Local & Relatório Pós-Culto (`JsonlEventAuditStore`)** | ✅ Testado (unitário) | NDJSON local opt-in por culto/evento, retenção configurável (padrão 30 dias), sanitização de segredos e assertividade por julgamento humano. |
+| **Integração HTTP Holyrics (`HolyricsClient`)** | 🟡 Parcial (testado com mocks + leitura real) | `GetCurrentPresentation`, `GetSong`, `SearchLyrics`, `ShowLyrics`, `ActionNext/Previous/GoToIndex`, `SetF9`, `ShowVerse`. *`ShowLyrics` e apresentações com lacunas em `slide_number` ainda requerem validação em uso ao vivo na cabine.* |
+| **Identificação automática de música não aberta pelo canto** | ⏳ Próxima etapa | Busca manual via `SearchLyrics` já está integrada em Louvor; descoberta totalmente autônoma pelo canto (e estudo de cadência/canal do regente) em fase de planejamento. |
+| **Provedores STT em nuvem (`Groq`, `Deepgram`) e outros projetores** | ⏳ Planejado | Contratos plugáveis prontos (`ISttProvider`, `IProjectionController`); implementação ativa hoje é `Whisper.net Local` + `HolyricsClient`. |
 
 ---
 
 ## Requisitos
 
-### Obrigatórios (Aplicação Principal — .NET)
-- **.NET SDK 10.0** (o arquivo [`global.json`](global.json) especifica `10.0.202` com `rollForward: latestFeature`).
-- **Sistema operacional:** macOS (Apple Silicon com Metal ou x64) ou Windows 10/11.
-- **Conexão à internet na 1ª execução:** apenas para restaurar pacotes NuGet e baixar automaticamente o modelo `ggml-large-v3-turbo-q5_0.bin` (~547 MB) para a pasta `models/`. Depois disso, o motor local roda **100% offline**.
-
-### Opcionais (Conforme o Cenário)
-- **Holyrics** com **API Server** ativado na mesma rede local (`Arquivo → Configurações → API Server`) — veja o guia passo a passo em [docs/guia_conexao_holyrics.md](docs/guia_conexao_holyrics.md).
-- **NDI Tools** (`NDI Virtual Input`) caso deseje receber o áudio pela rede a partir do **vMix** (ou outro software NDI) sem cabos adicionais.
-- **Python 3.9+** apenas se quiser executar o protótipo histórico da Fase 0 (`src/agente_multimidia/`) ou os scripts de benchmark em `scripts/`.
+- **.NET SDK 10.0** ([`global.json`](global.json) especifica `10.0.202` com `rollForward: latestFeature`).
+- **SO:** macOS (Apple Silicon com Metal ou x64) ou Windows 10/11.
+- **Internet apenas na 1ª execução** (pacotes NuGet + download do modelo Whisper ~547 MB para `models/`). Depois roda **100% offline**.
+- **Opcionais:** Holyrics com **API Server** ativo na LAN ([guia](docs/guia_conexao_holyrics.md)) e **NDI Tools (`NDI Virtual Input`)** para receber áudio de rede do vMix.
 
 ---
 
 ## Instalação e Execução
 
-### 1. Restaurar, compilar e rodar os testes (.NET)
-
 ```bash
+# 1. Restaurar, compilar e rodar a suíte unitária completa
 dotnet restore AgenteMultimidia.sln
 dotnet build AgenteMultimidia.sln
 dotnet test AgenteMultimidia.sln
-```
 
-### 2. Executar o LyricMind Desktop
-
-```bash
+# 2. Executar o LyricMind Desktop
 dotnet run --project src/AgenteMultimidia.Desktop/AgenteMultimidia.Desktop.csproj
-```
 
-### 3. Diagnóstico rápido de áudio e Whisper.net (CLI)
-
-Verifica dispositivos de entrada detectados pelo `SoundFlow`, nível RMS do microfone e carregamento do modelo `Whisper.net`:
-
-```bash
+# 3. Diagnóstico rápido de áudio e Whisper.net (CLI)
 dotnet run --project src/AgenteMultimidia.Desktop/AgenteMultimidia.Desktop.csproj -- --diag
-```
 
-### 4. Empacotar como aplicativo `.app` no macOS
-
-Após compilar (`dotnet build`), você pode gerar o bundle `dist/LyricMind.app` com ícone no Dock e assinatura ad-hoc para permissão de microfone:
-
-```bash
+# 4. Empacotar e assinar como .app no macOS
 bash scripts/build_mac_app.sh
 open dist/LyricMind.app
 ```
 
-> **Permissão de Microfone no macOS:** caso o medidor VU fique zerado, autorize o **LyricMind** (ou o Terminal ao rodar via `dotnet run`) em *Ajustes do Sistema → Privacidade e Segurança → Microfone*.
-
-### 5. Testes do protótipo legado da Fase 0 (Python — opcional)
-
-No macOS/Linux:
-
-```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
-PYTHONPATH=src python3 -m agente_multimidia.cli simulate --lyrics data/examples/exemplo_louvor.txt
-```
-
-No Windows (PowerShell):
-
-```powershell
-$env:PYTHONPATH="src"
-python -m unittest discover -s tests -v
-python -m agente_multimidia.cli simulate --lyrics data/examples/exemplo_louvor.txt
-```
+> **Permissões no macOS:** autorize **Microfone** e **Rede Local** para o **LyricMind** em *Ajustes do Sistema → Privacidade e Segurança*.
 
 ---
 
 ## Como Usar
 
-1. **Conecte ao Holyrics (opcional para testes locais):**
-   - No PC do Holyrics, ative o **API Server**, gere um **Token** e anote o **IPv4** e a **Porta**.
-   - No LyricMind, abra a aba **Setup → 3. Projeção (Holyrics)**, preencha `http://<IP>:<PORTA>` e o Token, clique em **Testar Conexão** e depois em **Salvar**.
-   - Consulte o guia passo a passo: [docs/guia_conexao_holyrics.md](docs/guia_conexao_holyrics.md).
-2. **Escolha a entrada de áudio:**
-   - Em **Setup → 1. Entrada de Áudio**, clique em **`↻ Atualizar`** e selecione o microfone, interface USB ou **`NDI Audio`** (via NDI Virtual Input).
-3. **Opere com segurança na aba Louvor ou Palavra:**
-   - Comece em **`SHADOW MODE`** (amarelo — nada é enviado ao telão).
-   - Clique em **`● Microfone`** para iniciar a escuta em tempo real.
-   - Se conectado ao Holyrics, a música aberta lá sincroniza automaticamente a cada 3s (ou clique em **`↻ Holyrics`**). Sem Holyrics, use os exemplos locais ou clique em **`✎ Editar`** para colar qualquer letra.
-   - Quando estiver confiante, clique em **`SHADOW MODE`** para alternar para **`AO VIVO`** (verde).
+1. **Configure em `Setup → Conexões & Áudio`:**
+   - Escolha a entrada de áudio (`NDI Audio`, USB ou Microfone).
+   - Preencha URL (`http://<IP>:<PORTA>`) e Token do **Holyrics API Server**, clique em **Testar Conexão** e **Salvar** (veja [docs/guia_conexao_holyrics.md](docs/guia_conexao_holyrics.md)).
+   - Com a conexão salva, o LyricMind sincroniza automaticamente a música ativa do Holyrics a cada 2,5 s.
+2. **Teste com segurança em `Setup → Testes & Simulação`:**
+   - Use **Replay WAV** (detecta automaticamente arquivos `.wav` em `data/audio/`) ou **Simular Texto** acompanhando STT, slides e detecção bíblica no próprio monitor da aba de testes.
+3. **Opere em `Louvor` e `Palavra`:**
+   - Comece em **`SHADOW MODE`** (amarelo — zero comandos de escrita ao Holyrics) e ative o áudio pelo botão **`● Ativar Áudio`** no topo.
+   - Em **Louvor**, pesquise músicas direto na base do Holyrics ou acompanhe a música sincronizada automaticamente.
+   - Em **Palavra**, use a voz ou a busca manual (rápida ou `Livro + Cap + Vers`).
+   - Quando estiver seguro, alterne **`SHADOW MODE` → `AO VIVO`**.
+4. **Avalie depois em `Setup → Relatório Pós-Culto`:**
+   - Ative o registro local antes do culto para cruzar transcrições do Whisper com as trocas realizadas e julgar acertos, erros e omissões por evento.
 
 ### Atalhos de Teclado (Cabine)
 
@@ -133,73 +106,27 @@ python -m agente_multimidia.cli simulate --lyrics data/examples/exemplo_louvor.t
 | :---: | :--- |
 | `Espaço` | **Kill-Switch** — pausa ou retoma a automação da IA imediatamente |
 | `→` / `←` | Avança ou volta slide manualmente |
-| `R` | Pula direto para o primeiro slide de Refrão/Ponte |
-| `F9` | Oculta ou mostra o texto no Holyrics (tela limpa mantendo o slide) |
+| `F9` | Oculta ou reexibe o texto no Holyrics (mantendo o slide) |
 | `S` | Alterna entre `SHADOW MODE` e `AO VIVO` |
 
-*(Os atalhos são ignorados automaticamente enquanto você digita em qualquer campo de texto.)*
+*(Atalhos são ignorados automaticamente enquanto você digita em campos de texto.)*
 
 ---
 
-## Arquitetura
+## Arquitetura e Documentação
 
-```text
-Entrada de Áudio (Mic / USB / NDI Audio)
-        │  SoundFlowAudioCapture (IAudioSource · 16 kHz mono)
-        ▼
-Transcrição Local (NativeWhisperSession · Whisper.net GGML + AGC)
-        │  Delta de texto + silêncio + VU
-        ├──► Aba Louvor: SlideTracker (Modo Exato / Antecipação / Refrão / HOLD)
-        │         └──► LiveProjectionRunner (Kill-Switch + F9 automático)
-        │                   └──► HolyricsClient (IProjectionController · HTTP LAN)
-        │
-        └──► Aba Palavra: BibleReferenceParser (Regex PT-BR + Memória Livro/Cap)
-                            └──► HolyricsClient.ShowVerseAsync (HTTP LAN)
-```
-
-### Estrutura do Repositório
-
-```text
-AgenteMultimidia/
-├── AgenteMultimidia.sln                  # Solução principal .NET 10
-├── Directory.Build.props                 # net10.0, Nullable, TreatWarningsAsErrors
-├── global.json                           # SDK .NET 10.0.202
-├── src/
-│   ├── AgenteMultimidia.Core/            # Domínio, contratos plugáveis, SlideTracker,
-│   │                                     # BibleReferenceParser, SongIdentifier, LyricsFormatter,
-│   │                                     # LiveProjectionRunner (sem dependências de UI/SO)
-│   ├── AgenteMultimidia.Infrastructure/  # SoundFlowAudioCapture, NativeWhisperSession,
-│   │                                     # HolyricsClient, JsonSettingsStore, HardwareAdvisor
-│   ├── AgenteMultimidia.Desktop/         # App Avalonia UI 12.2.2 (Views, ViewModels, Assets)
-│   └── agente_multimidia/                # Protótipo legado Python (Fase 0 / CLI offline)
-├── tests/
-│   ├── AgenteMultimidia.Core.Tests/      # Testes unitários C# (xUnit — 19 testes)
-│   └── test_*.py                         # Testes unitários Python da Fase 0 (unittest — 9 testes)
-├── scripts/                              # Empacotamento macOS (build_mac_app.sh) e benchmarks STT
-├── docs/
-│   ├── arquitetura.md                 # Arquitetura detalhada e decisões técnicas
-│   ├── guia_conexao_holyrics.md       # Guia passo a passo (Holyrics + LyricMind)
-│   └── tutorial_yt_dlp.md             # Notas de uso do yt-dlp para coleta de áudio de teste
-├── CONTRIBUTING.md                       # Guia para futuros contribuidores
-└── SECURITY.md                           # Práticas de segurança e tratamento de segredos
-```
-
-Mais detalhes técnicos em [docs/arquitetura.md](docs/arquitetura.md).
+- **[docs/arquitetura.md](docs/arquitetura.md)** — arquitetura visual completa em diagramas Mermaid (pipeline, motor fuzzy de similaridade, anti-oscilação, F9, Palavra, auditoria e mapa da API Holyrics).
+- **[docs/guia_conexao_holyrics.md](docs/guia_conexao_holyrics.md)** — passo a passo de configuração do Holyrics API Server e conexão com o LyricMind.
+- **[data/bibles/consultation/ATTRIBUTION.md](data/bibles/consultation/ATTRIBUTION.md)** — licença (CC BY 3.0 BR) e limites de uso do texto auxiliar de consulta (Bíblia Livre).
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** e **[SECURITY.md](SECURITY.md)** — boas práticas de contribuição, privacidade e segurança.
 
 ---
 
-## Segurança no Culto
+## Segurança e Privacidade
 
-- **`SHADOW MODE` por padrão:** enquanto estiver ativo, nenhuma requisição HTTP de escrita (`ActionNext`, `ActionGoToIndex`, `SetF9`, `ShowVerse`, `CreateSong`) é enviada ao Holyrics — apenas leituras para sincronização.
-- **Kill-Switch (`Espaço`):** suspende a automação instantaneamente e limpa a janela do alinhador ao retomar.
-- **Privacidade local:** com o `Whisper.net Local`, nenhum áudio do culto sai da sua rede.
-- Consulte [SECURITY.md](SECURITY.md) para detalhes sobre tokens e boas práticas.
-
----
-
-## Contribuição
-
-Este projeto está sendo estruturado para abertura open source futura. Veja as diretrizes de ambiente, padrões de código, testes e extensões plugáveis em [CONTRIBUTING.md](CONTRIBUTING.md).
+- **`SHADOW MODE` por padrão** e **Kill-Switch (`Espaço`)** imediato.
+- **Processamento 100% local:** nenhum áudio é gravado em disco nem enviado para nuvem/terceiros.
+- **Logs opt-in sanitizados:** tokens, `Bearer` e chaves são mascarados automaticamente antes de gravar qualquer NDJSON local.
 
 ---
 

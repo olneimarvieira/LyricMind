@@ -81,6 +81,8 @@ public static class BibleCanon
         ["Apocalipse"] = 22
     };
 
+    public static IReadOnlyList<string> AllBooks { get; } = [.. ChapterCounts.Keys];
+
     public static bool TryGetChapterCount(string book, out int chapters) =>
         ChapterCounts.TryGetValue(book, out chapters);
 
