@@ -158,6 +158,7 @@ public sealed class AppSettings
     // Registro local de auditoria por culto/evento (opt-in por padrão; somente texto, sem áudio nem segredos)
     public bool EnableAuditLogging { get; set; }
     public int AuditLogRetentionDays { get; set; } = 30;
+    public string AuditLogDirectory { get; set; } = string.Empty;
     public string ActiveEventId { get; set; } = string.Empty;
     public string ActiveEventName { get; set; } = string.Empty;
 }

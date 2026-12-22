@@ -45,22 +45,44 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
     private readonly SemaphoreSlim _ioGate = new(1, 1);
     private readonly Func<DateTimeOffset> _clock;
     private readonly Dictionary<string, CachedEventSummary> _summaryCache = new(StringComparer.Ordinal);
+    private readonly string _defaultStorageDirectory;
 
     public JsonlEventAuditStore(string? storageDirectory = null, Func<DateTimeOffset>? clock = null)
     {
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
-        if (!string.IsNullOrWhiteSpace(storageDirectory))
-        {
-            StorageDirectory = Path.GetFullPath(storageDirectory);
-        }
-        else
-        {
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            StorageDirectory = Path.GetFullPath(Path.Combine(appData, "LyricMind", "logs", "events"));
-        }
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        _defaultStorageDirectory = Path.GetFullPath(Path.Combine(appData, "LyricMind", "logs", "events"));
+        StorageDirectory = !string.IsNullOrWhiteSpace(storageDirectory)
+            ? Path.GetFullPath(storageDirectory.Trim())
+            : _defaultStorageDirectory;
     }
 
-    public string StorageDirectory { get; }
+    public string StorageDirectory { get; private set; }
+
+    /// <summary>
+    /// Permite alterar a pasta local onde os arquivos NDJSON de auditoria são salvos.
+    /// Quando vazio/nulo, restaura o diretório padrão (<c>%AppData%/LyricMind/logs/events</c>).
+    /// </summary>
+    public void SetStorageDirectory(string? customDirectory)
+    {
+        string target = string.IsNullOrWhiteSpace(customDirectory)
+            ? _defaultStorageDirectory
+            : Path.GetFullPath(customDirectory.Trim());
+
+        _ioGate.Wait();
+        try
+        {
+            if (!string.Equals(StorageDirectory, target, StringComparison.Ordinal))
+            {
+                StorageDirectory = target;
+                _summaryCache.Clear();
+            }
+        }
+        finally
+        {
+            _ioGate.Release();
+        }
+    }
 
     public static string BuildEventId(string? eventName, DateTimeOffset timestampLocal)
     {

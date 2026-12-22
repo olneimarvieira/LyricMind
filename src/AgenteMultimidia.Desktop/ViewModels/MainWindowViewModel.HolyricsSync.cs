@@ -287,8 +287,10 @@ public sealed partial class MainWindowViewModel
                 if (isNewSong || showFeedback)
                 {
                     _isDemoSongLoaded = false;
+                    _runner.IsOfflineTestSession = false;
                     _activeRawLyrics = string.Join("\n\n", song.Items.Where(s => !string.IsNullOrWhiteSpace(s.Text)).Select(s => s.Text));
                     _runner.LoadSong(song, startIndex: idx);
+                    _ = _runner.LoadLearnedTransitionPriorsAsync();
                     _modeRouter.RetainLoadedHolyricsSong(info.Id, song, info.HasSlideNumberGaps);
                     AddSessionSong(new HolyricsSongSummary(info.Id ?? song.Id, song.Title, song.Artist));
                     SongTitle = $"{song.Title} (Holyrics)";
@@ -409,9 +411,11 @@ public sealed partial class MainWindowViewModel
             }
 
             _isDemoSongLoaded = false;
+            _runner.IsOfflineTestSession = false;
             ResetHolyricsSyncCache();
             _activeRawLyrics = string.Join("\n\n", song.Items.Where(s => !string.IsNullOrWhiteSpace(s.Text)).Select(s => s.Text));
             _runner.LoadSong(song, startIndex: 0);
+            _ = _runner.LoadLearnedTransitionPriorsAsync();
             _modeRouter.RetainLoadedHolyricsSong(summary.Id, song, false);
             SongTitle = $"{song.Title} (Holyrics)";
             Slides.Clear();

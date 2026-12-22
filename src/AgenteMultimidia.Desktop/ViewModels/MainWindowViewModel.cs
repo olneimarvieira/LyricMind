@@ -399,6 +399,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private readonly JsonSettingsStore _settingsStore = new();
     private readonly ThemePreferenceController _themeController = new();
     private readonly JsonlEventAuditStore _auditStore = new();
+    private readonly SqliteSongTransitionStore _transitionStore = new();
     private readonly EventAuditRecorder _auditRecorder;
     private readonly LiveProjectionRunner _runner;
     private readonly ServiceModeRouter _modeRouter;
@@ -477,6 +478,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
     // Auditoria local & Relatório pós-culto (Setup)
     private bool _enableAuditLogging;
     private int _auditLogRetentionDays = 30;
+    private string _auditLogDirectory = string.Empty;
+    private string _transitionMemorySummary = "Banco SQLite local (lyricmind.db): nenhuma transição aprendida ainda.";
     private string _activeEventName = string.Empty;
     private EventLogSummary? _selectedReportEvent;
     private string _auditReportHeadline = "Nenhum evento selecionado";
@@ -506,7 +509,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
                 CooldownSeconds = 1.25
             },
             bibleTextProvider: _bibleTextProvider,
-            bibleReadingFallbackProvider: _bibleConsultationProvider);
+            bibleReadingFallbackProvider: _bibleConsultationProvider,
+            transitionMemoryStore: _transitionStore);
         _modeRouter = new ServiceModeRouter(_runner);
 
         HardwareRecommendation hw = HardwareAdvisor.Evaluate();
@@ -583,6 +587,9 @@ public sealed partial class MainWindowViewModel : ObservableObject
         StartNewEventCommand = new AsyncRelayCommand(StartNewEventAsync);
         RefreshAuditReportCommand = new AsyncRelayCommand(RefreshAuditEventsAsync);
         DeleteSelectedEventCommand = new AsyncRelayCommand(DeleteSelectedEventAsync);
+        ApplyAuditLogDirectoryCommand = new AsyncRelayCommand(ApplyAuditLogDirectoryAsync);
+        ClearCurrentSongLearningCommand = new AsyncRelayCommand(ClearCurrentSongLearningAsync);
+        ClearAllLearningCommand = new AsyncRelayCommand(ClearAllLearningAsync);
 
         if (Application.Current is not null)
         {
@@ -1132,6 +1139,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
     }
 
     public string AuditStoragePath => _auditStore.StorageDirectory;
+    public string AuditLogDirectory { get => _auditLogDirectory; set => SetField(ref _auditLogDirectory, value ?? string.Empty); }
+    public string TransitionMemorySummary { get => _transitionMemorySummary; private set => SetField(ref _transitionMemorySummary, value); }
     public string ActiveEventIdBadge => $"ID: {_auditRecorder.ActiveEventId}";
 
     public EventLogSummary? SelectedReportEvent
@@ -1189,6 +1198,9 @@ public sealed partial class MainWindowViewModel : ObservableObject
     public ICommand StartNewEventCommand { get; }
     public ICommand RefreshAuditReportCommand { get; }
     public ICommand DeleteSelectedEventCommand { get; }
+    public ICommand ApplyAuditLogDirectoryCommand { get; }
+    public ICommand ClearCurrentSongLearningCommand { get; }
+    public ICommand ClearAllLearningCommand { get; }
 
     public void Shutdown()
     {
@@ -1244,7 +1256,13 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
         _activeRawLyrics = rawLyrics;
         Song song = new(Guid.NewGuid().ToString("N")[..8], title, "", formatted);
+        _runner.IsOfflineTestSession = _isDemoSongLoaded;
         _runner.LoadSong(song);
+        if (!_isDemoSongLoaded)
+        {
+            _ = _runner.LoadLearnedTransitionPriorsAsync();
+        }
+
         _modeRouter.ClearRetainedHolyricsSong();
 
         SongTitle = song.Title;

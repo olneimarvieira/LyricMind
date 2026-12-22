@@ -34,6 +34,7 @@ public sealed class LiveProjectionRunner
     private readonly IProjectionController _controller;
     private readonly IBibleTextProvider? _bibleTextProvider;
     private readonly IBibleConsultationProvider? _bibleReadingFallbackProvider;
+    private readonly ISongTransitionMemoryStore? _transitionMemoryStore;
     private readonly SemaphoreSlim _bibleGate = new(1, 1);
     private SlideTrackerOptions _options;
     private string? _lastAutoBibleKey;
@@ -41,6 +42,10 @@ public sealed class LiveProjectionRunner
     private string? _lastManualBibleKey;
     private string? _lastAutoNavSignature;
     private double _lastAutoNavSeconds = -1e9;
+    private (int FromIndex, int ToIndex, DateTimeOffset TimestampUtc)? _lastAutoTransition;
+    private int _consecutiveOffSongChunks;
+    private double _firstOffSongChunkSeconds = -1e9;
+    private bool _inLostSyncRecovery;
 
     public LiveProjectionRunner(
         IProjectionController controller,
@@ -48,28 +53,35 @@ public sealed class LiveProjectionRunner
         BibleReferenceParser? bibleParser = null,
         IBibleTextProvider? bibleTextProvider = null,
         IBibleConsultationProvider? bibleReadingFallbackProvider = null,
-        BibleReadingOptions? bibleReadingOptions = null)
+        BibleReadingOptions? bibleReadingOptions = null,
+        ISongTransitionMemoryStore? transitionMemoryStore = null)
     {
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
         _options = options ?? new SlideTrackerOptions();
         BibleParser = bibleParser ?? new BibleReferenceParser();
         _bibleTextProvider = bibleTextProvider;
         _bibleReadingFallbackProvider = bibleReadingFallbackProvider;
+        _transitionMemoryStore = transitionMemoryStore;
         ReadingTracker = new BibleReadingTracker(bibleReadingOptions);
     }
 
     public SlideTracker? Tracker { get; private set; }
+    public string? CurrentSongSignature { get; private set; }
     public BibleReferenceParser BibleParser { get; }
     public BibleReadingTracker ReadingTracker { get; }
     public BibleReference? CurrentBibleReference { get; private set; }
     public bool IsPaused { get; private set; }
     public bool ShadowMode => _controller.ShadowMode;
+    public bool IsOfflineTestSession { get; set; }
     public bool IsTextHidden { get; private set; }
+    public bool IsInLostSyncRecovery => IsTextHidden && _inLostSyncRecovery;
     public bool IsBibleStagedHidden => ReadingTracker.IsStagedHidden && IsTextHidden;
     public bool AutoHideInstrumental { get; set; } = true;
     public bool AutoAdvanceBibleReading { get; set; } = true;
     public bool AllowConsultationForBibleReading { get; set; } = true;
     public double InstrumentalHideSeconds { get; set; } = 10.0;
+    public double LostSyncHideSeconds { get; set; } = 3.8;
+    public double ManualCorrectionWindowSeconds { get; set; } = 4.0;
     public double VocalPresenceConfidence { get; set; } = 0.48;
     public double BibleDuplicateCooldownSeconds { get; set; } = 8.0;
     public double BibleNavigationCooldownSeconds { get; set; } = 2.5;
@@ -90,9 +102,42 @@ public sealed class LiveProjectionRunner
     public IReadOnlyList<string> LoadSong(Song song, int startIndex = 0)
     {
         Tracker = new SlideTracker(song, _options, startIndex);
+        CurrentSongSignature = SongTransitionWeights.ComputeSongSignature(song);
         _lastVocalMatchSeconds = -1e9;
         _consecutiveModerateVocalHits = 0;
+        _consecutiveOffSongChunks = 0;
+        _firstOffSongChunkSeconds = -1e9;
+        _inLostSyncRecovery = false;
+        _lastAutoTransition = null;
         return TextNormalizer.ExtractUniqueKeyterms(song.Items.Select(s => s.Text));
+    }
+
+    /// <summary>
+    /// Carrega os pesos de transição aprendidos no SQLite para a música atualmente carregada
+    /// (vinculados à assinatura estrutural dos slides — nunca aplica índices de outra edição).
+    /// </summary>
+    public async Task LoadLearnedTransitionPriorsAsync(CancellationToken cancellationToken = default)
+    {
+        if (_transitionMemoryStore is null || Tracker is null || string.IsNullOrWhiteSpace(CurrentSongSignature))
+        {
+            return;
+        }
+
+        try
+        {
+            IReadOnlyDictionary<(int FromIndex, int ToIndex), double> priors = await _transitionMemoryStore
+                .GetTransitionPriorsAsync(CurrentSongSignature, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            Tracker.SetTransitionPriors(priors);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Falha na leitura de memória auxiliar nunca interrompe a projeção ao vivo.
+        }
     }
 
     /// <summary>
@@ -106,6 +151,10 @@ public sealed class LiveProjectionRunner
         _lastAutoNavSeconds = -1e9;
         _lastAutoNavSignature = null;
         _consecutiveModerateVocalHits = 0;
+        _consecutiveOffSongChunks = 0;
+        _firstOffSongChunkSeconds = -1e9;
+        _inLostSyncRecovery = false;
+        _lastAutoTransition = null;
         Tracker?.ResetTiming();
         ReadingTracker.Reset();
     }
@@ -195,11 +244,18 @@ public sealed class LiveProjectionRunner
         }
 
         _consecutiveModerateVocalHits = 0;
+        _consecutiveOffSongChunks = 0;
+        _firstOffSongChunkSeconds = -1e9;
+        _inLostSyncRecovery = false;
+
+        int? previousIndex = Tracker?.CurrentIndex;
         if (Tracker is not null)
         {
             Tracker.SetCurrentIndex(index, effectiveTs);
             Tracker.ResetWindow();
         }
+
+        await RecordManualTransitionFeedbackAsync(previousIndex, index, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -226,17 +282,37 @@ public sealed class LiveProjectionRunner
         _lastObservedTimestampSeconds = chunk.TimestampSeconds;
 
         SlideTrackerState preState = Tracker.CaptureState();
-        AlignmentDecision decision = Tracker.Update(chunk);
+        bool wasRecoverySearch = IsTextHidden;
+        AlignmentDecision decision = Tracker.Update(chunk, isRecoverySearch: wasRecoverySearch);
 
         bool isCooldownHold = decision.Action == AlignmentAction.Hold
             && decision.Reason.StartsWith("Em cooldown", StringComparison.OrdinalIgnoreCase);
         bool strongVocal = decision.Confidence >= _options.MinConfidence || decision.Action != AlignmentAction.Hold;
         bool moderateVocal = decision.Confidence >= VocalPresenceConfidence;
+        int incomingTokenCount = TextNormalizer.Tokenize(chunk.Text).Length;
+        double incomingBestScore = !strongVocal && !isCooldownHold && incomingTokenCount >= 2
+            ? Tracker.EvaluateIncomingChunkBestScore(chunk.Text)
+            : 1.0;
+        bool isOffSongIncomingChunk = !strongVocal && !isCooldownHold && incomingTokenCount >= 2 && incomingBestScore < 0.44;
 
         if (strongVocal)
         {
             _lastVocalMatchSeconds = chunk.TimestampSeconds;
             _consecutiveModerateVocalHits = 0;
+            _consecutiveOffSongChunks = 0;
+            _firstOffSongChunkSeconds = -1e9;
+        }
+        else if (isOffSongIncomingChunk)
+        {
+            // Mesmo que palavras antigas em `_window` ainda segurem `moderateVocal` no 1º chunk,
+            // se o chunk recém-chegado claramente não pertence à música, já conta para detecção de descompasso.
+            _consecutiveModerateVocalHits = 0;
+            if (_consecutiveOffSongChunks == 0)
+            {
+                _firstOffSongChunkSeconds = chunk.TimestampSeconds;
+            }
+
+            _consecutiveOffSongChunks++;
         }
         else if (moderateVocal || isCooldownHold)
         {
@@ -245,6 +321,9 @@ public sealed class LiveProjectionRunner
             {
                 _lastVocalMatchSeconds = chunk.TimestampSeconds;
             }
+
+            _consecutiveOffSongChunks = 0;
+            _firstOffSongChunkSeconds = -1e9;
 
             if (moderateVocal)
             {
@@ -258,18 +337,8 @@ public sealed class LiveProjectionRunner
 
         try
         {
-            if (IsTextHidden && (strongVocal || _consecutiveModerateVocalHits >= 2))
-            {
-                await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
-                _consecutiveModerateVocalHits = 0;
-            }
-            else if (!strongVocal && !moderateVocal && !isCooldownHold
-                && AutoHideInstrumental && !IsTextHidden && _lastVocalMatchSeconds > -1e8
-                && (chunk.TimestampSeconds - _lastVocalMatchSeconds) >= InstrumentalHideSeconds)
-            {
-                await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
-            }
-
+            // 1. Primeiro executa a troca de slide (se houver) — assim, ao sair do F9 em recuperação global,
+            //    o Holyrics já posiciona no slide correto ANTES de reexibir o texto (evita piscar slide antigo!).
             if (decision.Action == AlignmentAction.Advance)
             {
                 if (decision.TargetIndex == decision.CurrentIndex + 1)
@@ -285,6 +354,33 @@ public sealed class LiveProjectionRunner
             {
                 await _controller.GoToIndexAsync(decision.TargetIndex, cancellationToken).ConfigureAwait(false);
             }
+
+            // 2. Controle de F9 (reexibir ao reencontrar a música ou ocultar em descompasso / instrumental)
+            if (IsTextHidden && (strongVocal || _consecutiveModerateVocalHits >= 2))
+            {
+                await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                _consecutiveModerateVocalHits = 0;
+                _inLostSyncRecovery = false;
+            }
+            else if (!strongVocal && !moderateVocal && !isCooldownHold
+                && AutoHideInstrumental && !IsTextHidden)
+            {
+                bool lostSyncConfirmed = _consecutiveOffSongChunks >= 3
+                    && _firstOffSongChunkSeconds > -1e8
+                    && (chunk.TimestampSeconds - _firstOffSongChunkSeconds) >= LostSyncHideSeconds;
+                bool instrumentalConfirmed = _lastVocalMatchSeconds > -1e8
+                    && (chunk.TimestampSeconds - _lastVocalMatchSeconds) >= InstrumentalHideSeconds;
+
+                if (lostSyncConfirmed || instrumentalConfirmed)
+                {
+                    await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
+                    if (lostSyncConfirmed)
+                    {
+                        _inLostSyncRecovery = true;
+                        Tracker.ResetWindow();
+                    }
+                }
+            }
         }
         catch
         {
@@ -297,7 +393,71 @@ public sealed class LiveProjectionRunner
             throw;
         }
 
+        if (decision.Action != AlignmentAction.Hold && decision.CurrentIndex != decision.TargetIndex)
+        {
+            _lastAutoTransition = (decision.CurrentIndex, decision.TargetIndex, DateTimeOffset.UtcNow);
+            await RecordAutoTransitionAsync(decision.CurrentIndex, decision.TargetIndex, cancellationToken).ConfigureAwait(false);
+        }
+
         return decision;
+    }
+
+    private async Task RecordAutoTransitionAsync(int fromIndex, int toIndex, CancellationToken cancellationToken)
+    {
+        if (IsOfflineTestSession || _controller.ShadowMode || _transitionMemoryStore is null || Tracker is null || string.IsNullOrWhiteSpace(CurrentSongSignature))
+        {
+            return;
+        }
+
+        try
+        {
+            await _transitionMemoryStore
+                .RecordTransitionAsync(CurrentSongSignature, Tracker.Song.Title, fromIndex, toIndex, isManual: false, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // Falha na gravação de memória auxiliar nunca interrompe o culto.
+        }
+    }
+
+    private async Task RecordManualTransitionFeedbackAsync(int? previousIndex, int newIndex, CancellationToken cancellationToken)
+    {
+        if (IsOfflineTestSession || _controller.ShadowMode || _transitionMemoryStore is null || Tracker is null || string.IsNullOrWhiteSpace(CurrentSongSignature))
+        {
+            return;
+        }
+
+        try
+        {
+            if (_lastAutoTransition is { } recentAuto
+                && (DateTimeOffset.UtcNow - recentAuto.TimestampUtc).TotalSeconds <= ManualCorrectionWindowSeconds
+                && recentAuto.ToIndex != newIndex)
+            {
+                // Autocorreção imediata: operador corrigiu a IA em < 4s -> penaliza transição errada e reforça a certa!
+                await _transitionMemoryStore
+                    .RecordCorrectionPenaltyAsync(
+                        CurrentSongSignature,
+                        Tracker.Song.Title,
+                        recentAuto.FromIndex,
+                        recentAuto.ToIndex,
+                        newIndex,
+                        cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                _lastAutoTransition = null;
+                await LoadLearnedTransitionPriorsAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else if (previousIndex is int prev && prev != newIndex)
+            {
+                await _transitionMemoryStore
+                    .RecordTransitionAsync(CurrentSongSignature, Tracker.Song.Title, prev, newIndex, isManual: true, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Falha na gravação de memória auxiliar nunca interrompe o operador.
+        }
     }
 
     /// <summary>

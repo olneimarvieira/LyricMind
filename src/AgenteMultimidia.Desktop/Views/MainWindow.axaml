@@ -604,6 +604,21 @@
               </Grid>
             </StackPanel>
           </Border>
+
+          <Border Classes="card" Padding="18">
+            <StackPanel Spacing="8">
+              <DockPanel>
+                <TextBlock Text="Inteligência Local de Transições (SQLite Embarcado)" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8">
+                  <Button Content="Limpar Música Atual" Classes="secondary" Command="{Binding ClearCurrentSongLearningCommand}" Padding="9,4" FontSize="11.5" />
+                  <Button Content="Limpar Tudo" Classes="secondary" Command="{Binding ClearAllLearningCommand}" Padding="9,4" FontSize="11.5" />
+                </StackPanel>
+              </DockPanel>
+              <TextBlock Text="{Binding TransitionMemorySummary}" FontSize="12.5" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+              <TextBlock Text="Aprende apenas em operação real (nunca em testes/demo), aplica teto de +6%, decaimento de 45 dias e autocorreção imediata quando o operador corrige um slide."
+                         FontSize="11.5" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" LineHeight="16" />
+            </StackPanel>
+          </Border>
         </StackPanel>
       </ScrollViewer>
 
@@ -758,6 +773,12 @@
                 <NumericUpDown Value="{Binding AuditLogRetentionDaysValue}" Minimum="1" Maximum="365" Increment="1" FormatString="0" Width="100" />
               </StackPanel>
             </WrapPanel>
+
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <TextBlock Grid.Column="0" Text="Pasta dos logs:" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,10,0" />
+              <TextBox Grid.Column="1" Text="{Binding AuditLogDirectory}" PlaceholderText="Vazio = padrão do sistema (%AppData%/LyricMind/logs/events)" Margin="0,0,8,0" />
+              <Button Grid.Column="2" Content="Aplicar Pasta" Classes="secondary" Command="{Binding ApplyAuditLogDirectoryCommand}" Padding="10,5" FontSize="12" />
+            </Grid>
 
             <Grid ColumnDefinitions="Auto,*">
               <TextBlock Grid.Column="0" Text="Evento para análise:" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,10,0" />

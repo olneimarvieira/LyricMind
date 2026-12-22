@@ -149,6 +149,7 @@ public sealed partial class MainWindowViewModel
             RaiseTestMonitorPropertiesChanged();
         }
 
+        _runner.IsOfflineTestSession = mode == "file" || _isDemoSongLoaded;
         _runner.ResetSessionTiming();
         _modeRouter.ResetSessionTiming();
         _auditRecorder.StartNewSession();
@@ -436,12 +437,27 @@ public sealed partial class MainWindowViewModel
 
                     if (route.WorshipDecision is not null)
                     {
-                        DecisionLabel = route.RequiresManualSongOpenInHolyrics
-                            ? "LOUVOR (LOCAL)"
-                            : route.WorshipDecision.Action.ToString().ToUpperInvariant();
+                        bool justEnteredLostSyncF9 = _runner.IsInLostSyncRecovery && !IsTextHidden;
+                        DecisionLabel = _runner.IsInLostSyncRecovery
+                            ? "F9 BUSCANDO"
+                            : route.RequiresManualSongOpenInHolyrics
+                                ? "LOUVOR (LOCAL)"
+                                : route.WorshipDecision.Action.ToString().ToUpperInvariant();
                         ConfidencePercent = Math.Round(route.WorshipDecision.Confidence * 100, 0);
-                        DecisionReason = route.Note ?? route.WorshipDecision.Reason;
+                        DecisionReason = _runner.IsInLostSyncRecovery
+                            ? "Descompasso detectado — texto ocultado (F9) enquanto busca o slide correto."
+                            : (route.Note ?? route.WorshipDecision.Reason);
                         IsTextHidden = _runner.IsTextHidden;
+                        if (justEnteredLostSyncF9)
+                        {
+                            _ = _auditRecorder.RecordF9Async(
+                                hidden: true,
+                                ShadowMode,
+                                AuditEventOrigin.Automatic,
+                                succeeded: true,
+                                sessionSeconds: ev.TimestampSeconds,
+                                detail: "Descompasso nos slides — texto ocultado (F9) em modo de busca global");
+                        }
                         if (route.WorshipDecision.Action != AlignmentAction.Hold
                             || route.ModeChanged
                             || route.WorshipDecision.TargetIndex != _currentSlideIndex)
@@ -529,6 +545,7 @@ public sealed partial class MainWindowViewModel
         CancellationToken ct = _simCts.Token;
 
         LoadSelectedPreset();
+        _runner.IsOfflineTestSession = true;
         DetectedReferenceText = "Aguardando trecho bíblico...";
         BibleContextText = "Memória: vazia";
         _isSimulationActive = true;

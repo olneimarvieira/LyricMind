@@ -27,6 +27,9 @@ public sealed partial class MainWindowViewModel
             RaiseThemePropertiesChanged();
 
             AuditLogRetentionDays = settings.AuditLogRetentionDays;
+            AuditLogDirectory = settings.AuditLogDirectory ?? string.Empty;
+            _auditStore.SetStorageDirectory(AuditLogDirectory);
+            RaisePropertyChanged(nameof(AuditStoragePath));
             if (!string.IsNullOrWhiteSpace(settings.ActiveEventId) || !string.IsNullOrWhiteSpace(settings.ActiveEventName))
             {
                 _auditRecorder.ConfigureEvent(settings.ActiveEventId, settings.ActiveEventName);
@@ -52,6 +55,7 @@ public sealed partial class MainWindowViewModel
             }
 
             await RefreshAuditEventsAsync();
+            await RefreshTransitionMemoryStatsAsync();
         }
         catch (Exception ex)
         {
@@ -81,10 +85,13 @@ public sealed partial class MainWindowViewModel
             Theme = SelectedTheme,
             EnableAuditLogging = EnableAuditLogging,
             AuditLogRetentionDays = AuditLogRetentionDays,
+            AuditLogDirectory = AuditLogDirectory.Trim(),
             ActiveEventId = _auditRecorder.ActiveEventId,
             ActiveEventName = _auditRecorder.ActiveEventName
         };
         await _settingsStore.SaveAsync(settings);
+        _auditStore.SetStorageDirectory(settings.AuditLogDirectory);
+        RaisePropertyChanged(nameof(AuditStoragePath));
         HolyricsUrl = settings.HolyricsBaseUrl;
         HolyricsToken = settings.HolyricsToken;
         _holyrics.Configure(settings.HolyricsBaseUrl, settings.HolyricsToken);
@@ -111,6 +118,7 @@ public sealed partial class MainWindowViewModel
                 Theme = current.Theme,
                 EnableAuditLogging = EnableAuditLogging,
                 AuditLogRetentionDays = AuditLogRetentionDays,
+                AuditLogDirectory = AuditLogDirectory.Trim(),
                 ActiveEventId = _auditRecorder.ActiveEventId,
                 ActiveEventName = _auditRecorder.ActiveEventName
             };
@@ -283,10 +291,82 @@ public sealed partial class MainWindowViewModel
             await _auditStore.DeleteEventAsync(_selectedReportEvent.EventId);
             AuditReportStatusMessage = $"Evento “{name}” removido do disco local.";
             await RefreshAuditEventsAsync();
+            await RefreshTransitionMemoryStatsAsync();
         }
         catch (Exception ex)
         {
             AuditReportStatusMessage = $"Erro ao apagar evento: {SanitizeForUi(ex.Message)}";
+        }
+    }
+
+    private async Task ApplyAuditLogDirectoryAsync()
+    {
+        try
+        {
+            string trimmed = AuditLogDirectory.Trim();
+            _auditStore.SetStorageDirectory(trimmed);
+            AuditLogDirectory = trimmed;
+            RaisePropertyChanged(nameof(AuditStoragePath));
+            await PersistAuditSettingsOnlyAsync();
+            AuditReportStatusMessage = string.IsNullOrWhiteSpace(trimmed)
+                ? $"Pasta de logs restaurada para o padrão: {AuditStoragePath}"
+                : $"Pasta de logs atualizada para: {AuditStoragePath}";
+            await RefreshAuditEventsAsync();
+        }
+        catch (Exception ex)
+        {
+            AuditReportStatusMessage = $"Pasta de logs inválida: {SanitizeForUi(ex.Message)}";
+        }
+    }
+
+    private async Task RefreshTransitionMemoryStatsAsync()
+    {
+        try
+        {
+            Core.Abstractions.SongTransitionMemoryStats stats = await _transitionStore.GetStatsAsync();
+            TransitionMemorySummary = stats.TransitionCount > 0
+                ? $"SQLite local (lyricmind.db): {stats.SongCount} música(s) · {stats.TransitionCount} rota(s) · {stats.TotalObservations} transição(ões) registrada(s)."
+                : "SQLite local (lyricmind.db): pronto — nenhuma transição aprendida ainda (aprende apenas em operação ao vivo).";
+        }
+        catch (Exception ex)
+        {
+            TransitionMemorySummary = $"Aviso SQLite local: {SanitizeForUi(ex.Message)}";
+        }
+    }
+
+    private async Task ClearCurrentSongLearningAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_runner.CurrentSongSignature))
+        {
+            SetupMessage = "Nenhuma música carregada no momento para limpar aprendizado.";
+            return;
+        }
+
+        try
+        {
+            await _transitionStore.ClearSongAsync(_runner.CurrentSongSignature);
+            _runner.Tracker?.SetTransitionPriors(null);
+            await RefreshTransitionMemoryStatsAsync();
+            SetupMessage = $"Aprendizado limpo para “{SongTitle}”.";
+        }
+        catch (Exception ex)
+        {
+            SetupMessage = $"Erro ao limpar aprendizado da música: {SanitizeForUi(ex.Message)}";
+        }
+    }
+
+    private async Task ClearAllLearningAsync()
+    {
+        try
+        {
+            await _transitionStore.ClearAllAsync();
+            _runner.Tracker?.SetTransitionPriors(null);
+            await RefreshTransitionMemoryStatsAsync();
+            SetupMessage = "Todo o histórico de pesos aprendidos no SQLite foi limpo ✓";
+        }
+        catch (Exception ex)
+        {
+            SetupMessage = $"Erro ao limpar banco de aprendizado: {SanitizeForUi(ex.Message)}";
         }
     }
 }

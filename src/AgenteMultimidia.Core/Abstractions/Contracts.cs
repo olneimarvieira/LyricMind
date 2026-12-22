@@ -102,3 +102,47 @@ public interface IEventAuditStore
     Task<int> PruneExpiredEventsAsync(int retentionDays, CancellationToken cancellationToken = default);
     Task DeleteEventAsync(string eventId, CancellationToken cancellationToken = default);
 }
+
+public sealed record SongTransitionMemoryStats(
+    int SongCount,
+    int TransitionCount,
+    long TotalObservations,
+    string DatabasePath);
+
+/// <summary>
+/// Memória local embarcada (ex.: SQLite) de transições aprendidas por música para acelerar retornos
+/// frequentes (Refrão, Ponte, Início, Repetição de final) com 5 travas determinísticas:
+/// teto de bônus (+0.06), decaimento por recência (45 dias), penalidade por correção manual,
+/// vínculo com assinatura estrutural dos slides e isolamento de testes offline.
+/// </summary>
+public interface ISongTransitionMemoryStore
+{
+    string DatabasePath { get; }
+
+    Task<IReadOnlyDictionary<(int FromIndex, int ToIndex), double>> GetTransitionPriorsAsync(
+        string songSignature,
+        DateTimeOffset? nowUtc = null,
+        CancellationToken cancellationToken = default);
+
+    Task RecordTransitionAsync(
+        string songSignature,
+        string songTitle,
+        int fromIndex,
+        int toIndex,
+        bool isManual,
+        DateTimeOffset? timestampUtc = null,
+        CancellationToken cancellationToken = default);
+
+    Task RecordCorrectionPenaltyAsync(
+        string songSignature,
+        string songTitle,
+        int wrongFromIndex,
+        int wrongToIndex,
+        int correctedToIndex,
+        DateTimeOffset? timestampUtc = null,
+        CancellationToken cancellationToken = default);
+
+    Task<SongTransitionMemoryStats> GetStatsAsync(CancellationToken cancellationToken = default);
+    Task ClearSongAsync(string songSignature, CancellationToken cancellationToken = default);
+    Task ClearAllAsync(CancellationToken cancellationToken = default);
+}

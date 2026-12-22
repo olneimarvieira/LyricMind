@@ -44,8 +44,9 @@ flowchart TD
         S1["Similaridade por Token (Levenshtein + stem leve)"]
         S2["Tolerância a 1 palavra trocada, ausente ou inserida"]
         S3["Antecipação na Penúltima Cláusula + Abertura do Próximo Slide"]
-        S4["Via Expressa de Retorno (índice em memória das aberturas únicas de cada slide)"]
-        S5["Desempate por Proximidade em Refrões Duplicados (prioriza próximo/atual)"]
+        S4["Via Expressa de Retorno (2 palavras fortes em Refrão/Ponte/Início/Final/Aprendido · 3–4 palavras demais)"]
+        S5["Pesos de Transição Aprendidos no SQLite (teto +6% · meia-vida 45d · autocorreção < 4s)"]
+        S6["Desempate por Proximidade em Refrões Duplicados (prioriza próximo/atual)"]
     end
 
     S --> Sim
@@ -70,16 +71,28 @@ flowchart TD
     Guard -->|"Rejeitado"| H["HOLD (mantém slide atual)"]
 ```
 
-### F9 Inteligente (Ocultar Texto em Momentos Instrumentais)
+### F9 Inteligente (Instrumental + Recuperação de Descompasso com Busca Global)
 
 ```mermaid
 stateDiagram-v2
     [*] --> Visivel: Slide ativo na tela
     Visivel --> PausaCurta: Silêncio entre linhas (< limiar)
     PausaCurta --> Visivel: Nova correspondência vocal ou baixa confiança tolerada
-    Visivel --> OcultoF9: Silêncio instrumental prolongado confirmado (SetF9 enable=true)
-    OcultoF9 --> Visivel: Voz retorna com correspondência na música (SetF9 enable=false)
+    Visivel --> OcultoF9: Silêncio instrumental (10s) OU 3+ chunks fora da letra (>= 3,8s) → SetF9(true)
+    OcultoF9 --> BuscaGlobal: Zera viés do slide antigo e varre todos os slides
+    BuscaGlobal --> Visivel: Slide encontrado → ActionGoToIndex(alvo) PRIMEIRO, depois SetF9(false)
     OcultoF9 --> Visivel: Seleção manual do operador (reexibe automaticamente)
+```
+
+### Banco de Dados Local Embarcado (`lyricmind.db` · SQLite WAL)
+
+```mermaid
+flowchart LR
+    OP["Culto Ao Vivo (nunca testes/demo)"] -->|"Transição confirmada ou clique manual"| DB["SQLite Local (lyricmind.db · modo WAL · chmod 0600)"]
+    OP -->|"Operador corrige IA em < 4s"| PEN["Autocorreção (penaliza A→B, reforça A→C)"]
+    PEN --> DB
+    DB -->|"Assinatura SHA-256 dos slides + meia-vida 45 dias + teto +6%"| TR["SlideTracker (libera retorno em 2 palavras + desempate)"]
+    LOGS["Logs NDJSON (pasta configurável no Setup)"] -.->|"Separados do banco interno"| REP["Relatório Pós-Culto"]
 ```
 
 ---
@@ -178,6 +191,6 @@ flowchart LR
 ## 7. Camadas do Projeto (.NET 10)
 
 - **`src/AgenteMultimidia.Core`**: núcleo sem dependência de UI ou SO — `Alignment/` (`TextNormalizer`, `SlideTracker`), `Bible/` (`BibleCanon`, `BibleReferenceParser`, `BibleVoiceCommandParser`, `BiblePreviewService`, `BibleVersionDetector`), `Orchestration/` (`LiveProjectionRunner`, `ServiceModeRouter`), `Audit/` (`AuditModels`, `EventAuditRecorder`), `Appearance/` (`ThemePreferenceController`) e `Discovery/`.
-- **`src/AgenteMultimidia.Infrastructure`**: `Audio/SoundFlowAudioCapture`, `Stt/NativeWhisperSession` + `TranscriptDeltaExtractor` + `HardwareAdvisor`, `Projection/HolyricsClient`, `Bible/LocalJsonBibleTextProvider` + `LocalConsultationBibleProvider` e `Persistence/JsonSettingsStore` + `JsonlEventAuditStore`.
+- **`src/AgenteMultimidia.Infrastructure`**: `Audio/SoundFlowAudioCapture`, `Stt/NativeWhisperSession` + `TranscriptDeltaExtractor` + `HardwareAdvisor`, `Projection/HolyricsClient`, `Bible/LocalJsonBibleTextProvider` + `LocalConsultationBibleProvider` e `Persistence/JsonSettingsStore` + `JsonlEventAuditStore` + `SqliteSongTransitionStore` (`lyricmind.db`).
 - **`src/AgenteMultimidia.Desktop`**: interface Avalonia UI `12.2.2` com operação limpa (**Louvor** e **Palavra** exclusivamente ao vivo/`SHADOW`, **Áudio global** e **switch Claro/Escuro** no topo) e **Setup** em menu lateral (**Conexões & Áudio**, **Testes & Simulação** autossuficiente e **Relatório Pós-Culto**).
 - **`tests/AgenteMultimidia.Core.Tests`**: suíte determinística com mocks HTTP, relógio controlado e dados sintéticos (sem tocar credenciais ou API real).
