@@ -446,8 +446,8 @@
         <!-- 3. Fita de Modulação de Áudio & Transcrição ao Vivo (100% idêntica em Louvor e Palavra) -->
         <Border Grid.Row="2" Classes="card" Padding="14,12">
           <StackPanel Spacing="8">
-            <DockPanel>
-              <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Grid ColumnDefinitions="*,Auto">
+              <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <Ellipse Width="8" Height="8" Fill="{Binding AudioLedColor}" VerticalAlignment="Center" />
                 <TextBlock Text="{Binding EngineStatus}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
                 <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="7,2" VerticalAlignment="Center">
@@ -458,8 +458,8 @@
                 </Border>
               </StackPanel>
 
-              <!-- Cápsula estilizada do medidor de modulação de áudio (VU) -->
-              <Border DockPanel.Dock="Right"
+              <!-- Cápsula estilizada do medidor de modulação de áudio (VU) alinhada à direita -->
+              <Border Grid.Column="1" HorizontalAlignment="Right" Margin="12,0,0,0"
                       Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1"
                       CornerRadius="8" Padding="10,4" VerticalAlignment="Center">
                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
@@ -476,7 +476,7 @@
                   <TextBlock Text="{Binding VuPercent, StringFormat='{}{0:0}%'}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Width="30" TextAlignment="Right" VerticalAlignment="Center" />
                 </StackPanel>
               </Border>
-            </DockPanel>
+            </Grid>
 
             <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="10,7">
               <StackPanel Spacing="3">
