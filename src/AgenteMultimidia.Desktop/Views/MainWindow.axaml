@@ -561,6 +561,32 @@
                 <ComboBox ItemsSource="{Binding AudioSources}" SelectedItem="{Binding SelectedAudioSource}" HorizontalAlignment="Stretch" />
                 <TextBlock Text="Filtro opcional (sobrescreve o dropdown se preenchido):" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="0,4,0,0" />
                 <TextBox Text="{Binding MicDeviceFilter}" PlaceholderText="Vazio = usa o dispositivo escolhido acima" />
+
+                <!-- Teste e modulação de sinal da entrada selecionada -->
+                <Grid ColumnDefinitions="Auto,*" Margin="0,2,0,0">
+                  <Button Grid.Column="0" Content="{Binding MicButtonText}" Command="{Binding ToggleMicCommand}"
+                          Background="{Binding MicButtonBg}" BorderBrush="{Binding MicButtonBorder}"
+                          Foreground="#3B82F6" FontWeight="SemiBold" Padding="10,5" FontSize="11.5" VerticalAlignment="Center" />
+                  <Border Grid.Column="1" HorizontalAlignment="Right" Margin="8,0,0,0"
+                          Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1"
+                          CornerRadius="8" Padding="10,4" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                      <Ellipse Width="7" Height="7" Fill="{Binding AudioLedColor}" VerticalAlignment="Center" />
+                      <TextBlock Text="SINAL" FontSize="10" FontWeight="Bold" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" />
+                      <ProgressBar Minimum="0" Maximum="100" Value="{Binding VuPercent}" Width="96" Height="8" CornerRadius="4" VerticalAlignment="Center">
+                        <ProgressBar.Foreground>
+                          <LinearGradientBrush StartPoint="0%,50%" EndPoint="100%,50%">
+                            <GradientStop Offset="0.0" Color="#10B981" />
+                            <GradientStop Offset="0.65" Color="#34D399" />
+                            <GradientStop Offset="1.0" Color="#F59E0B" />
+                          </LinearGradientBrush>
+                        </ProgressBar.Foreground>
+                      </ProgressBar>
+                      <TextBlock Text="{Binding VuPercent, StringFormat='{}{0:0}%'}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Width="30" TextAlignment="Right" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Border>
+                </Grid>
+
                 <TextBlock Text="Para vMix via rede no Mac, instale o NDI Virtual Input (NDI Tools) e clique em Atualizar." FontSize="11.5" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" LineHeight="17" />
               </StackPanel>
             </Border>
@@ -645,8 +671,8 @@
           <!-- Monitor Autossuficiente de Teste (Alterna automaticamente entre Louvor e Palavra) -->
           <Border Classes="card" Padding="16">
             <StackPanel Spacing="10">
-              <DockPanel>
-                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <Grid ColumnDefinitions="*,Auto">
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                   <TextBlock Text="Monitor de Teste" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center" />
                   <Border Background="{DynamicResource SubCardBg}" BorderBrush="{Binding TestMonitorModeBadgeColor}" BorderThickness="1" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
                     <TextBlock Text="{Binding TestMonitorModeBadge}" FontSize="11" FontWeight="Bold" Foreground="{Binding TestMonitorModeBadgeColor}" />
@@ -659,14 +685,26 @@
                   </Border>
                 </StackPanel>
 
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                    <TextBlock Text="Áudio/WAV" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" />
-                    <ProgressBar Minimum="0" Maximum="100" Value="{Binding VuPercent}" Width="72" Height="6" CornerRadius="3" Foreground="#10B981" VerticalAlignment="Center" />
-                  </StackPanel>
+                <StackPanel Grid.Column="1" HorizontalAlignment="Right" Orientation="Horizontal" Spacing="10" Margin="12,0,0,0" VerticalAlignment="Center">
+                  <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1"
+                          CornerRadius="8" Padding="10,4" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                      <TextBlock Text="ÁUDIO" FontSize="10" FontWeight="Bold" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" />
+                      <ProgressBar Minimum="0" Maximum="100" Value="{Binding VuPercent}" Width="116" Height="8" CornerRadius="4" VerticalAlignment="Center">
+                        <ProgressBar.Foreground>
+                          <LinearGradientBrush StartPoint="0%,50%" EndPoint="100%,50%">
+                            <GradientStop Offset="0.0" Color="#10B981" />
+                            <GradientStop Offset="0.65" Color="#34D399" />
+                            <GradientStop Offset="1.0" Color="#F59E0B" />
+                          </LinearGradientBrush>
+                        </ProgressBar.Foreground>
+                      </ProgressBar>
+                      <TextBlock Text="{Binding VuPercent, StringFormat='{}{0:0}%'}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Width="30" TextAlignment="Right" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Border>
                   <TextBlock Text="{Binding ConfidencePercent, StringFormat='Confiança: {0:0}%'}" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" />
                 </StackPanel>
-              </DockPanel>
+              </Grid>
 
               <ProgressBar Minimum="0" Maximum="100" Value="{Binding ConfidencePercent}" Height="5" CornerRadius="3" />
 
