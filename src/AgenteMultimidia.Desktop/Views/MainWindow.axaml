@@ -68,6 +68,7 @@
 
           <Button Content="{Binding ShadowButtonText}"
                   Command="{Binding ToggleShadowCommand}"
+                  ToolTip.Tip="{Binding ShadowButtonToolTip}"
                   Background="{Binding ShadowButtonBg}" BorderBrush="{Binding OnAirBorderColor}" Foreground="{Binding OnAirLabelColor}"
                   FontWeight="SemiBold" Padding="11,6" Margin="0,2,8,2" />
 
@@ -528,8 +529,8 @@
                     BorderThickness="0" CornerRadius="8" Padding="12,10"
                     HorizontalAlignment="Stretch" HorizontalContentAlignment="Left">
               <StackPanel Spacing="2">
-                <TextBlock Text="Relatório Pós-Culto" FontSize="13" FontWeight="SemiBold" Foreground="{Binding SetupAuditFg}" />
-                <TextBlock Text="Log local e assertividade" FontSize="11" Opacity="0.8" Foreground="{Binding SetupAuditFg}" />
+                <TextBlock Text="Logs de Eventos" FontSize="13" FontWeight="SemiBold" Foreground="{Binding SetupAuditFg}" />
+                <TextBlock Text="Histórico local por culto" FontSize="11" Opacity="0.8" Foreground="{Binding SetupAuditFg}" />
               </StackPanel>
             </Button>
           </StackPanel>
@@ -768,13 +769,13 @@
         </StackPanel>
       </ScrollViewer>
 
-      <!-- Seção 3: Relatório Pós-Culto (Auditoria Local & Assertividade) -->
+      <!-- Seção 3: Logs de Eventos (Histórico local simples em NDJSON por culto) -->
       <Border Grid.Column="2" Classes="card" Padding="18" IsVisible="{Binding IsSetupAuditSection}">
         <Grid RowDefinitions="Auto,*">
           <StackPanel Grid.Row="0" Spacing="10" Margin="0,0,0,10">
             <DockPanel>
               <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                <TextBlock Text="Registro Local &amp; Relatório Pós-Culto" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <TextBlock Text="Logs Locais de Eventos" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
                 <Border Background="{DynamicResource BadgeBg}" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
                   <TextBlock Text="{Binding ActiveEventIdBadge}" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Border>
@@ -810,54 +811,41 @@
             </Grid>
 
             <Grid ColumnDefinitions="Auto,*">
-              <TextBlock Grid.Column="0" Text="Evento para análise:" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,10,0" />
+              <TextBlock Grid.Column="0" Text="Evento salvo:" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,10,0" />
               <ComboBox Grid.Column="1" ItemsSource="{Binding SavedEvents}" SelectedItem="{Binding SelectedReportEvent}" HorizontalAlignment="Stretch" />
             </Grid>
 
             <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="12">
-              <StackPanel Spacing="4">
+              <StackPanel Spacing="3">
                 <TextBlock Text="{Binding AuditReportHeadline}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                <TextBlock Text="{Binding AuditAssertivenessSummary}" FontSize="12" FontWeight="SemiBold" Foreground="#10B981" TextWrapping="Wrap" />
-                <TextBlock Text="{Binding AuditSimilaritySummary}" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
-                <TextBlock Text="{Binding AuditOutcomesSummary}" FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" />
+                <TextBlock Text="{Binding AuditOutcomesSummary}" FontSize="11.5" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" />
                 <TextBlock Text="{Binding AuditReportStatusMessage}" FontSize="11" FontStyle="Italic" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
               </StackPanel>
             </Border>
           </StackPanel>
 
-          <!-- Linha do Tempo ocupa 100% da altura restante -->
+          <!-- Linha do Tempo somente leitura (Whisper + Slides + Versículos) -->
           <Border Grid.Row="1" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="8">
             <ScrollViewer>
               <ItemsControl ItemsSource="{Binding AuditTimeline}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate x:DataType="vm:AuditTimelineItemViewModel">
                     <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,6">
-                      <Grid ColumnDefinitions="*,Auto">
-                        <StackPanel Grid.Column="0" Spacing="3" Margin="0,0,12,0">
-                          <WrapPanel Orientation="Horizontal">
-                            <Border Background="{DynamicResource BadgeBg}" CornerRadius="4" Padding="6,1" Margin="0,0,6,2">
-                              <TextBlock Text="{Binding KindBadge}" FontSize="10.5" FontWeight="Bold" Foreground="{Binding KindBadgeColor}" />
-                            </Border>
-                            <TextBlock Text="{Binding TimestampLabel}" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,8,2" />
-                            <TextBlock Text="{Binding OriginLabel}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,2" />
-                            <TextBlock Text="·" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,6,2" />
-                            <TextBlock Text="{Binding ModeLabel}" FontSize="11" FontWeight="SemiBold" Foreground="#F59E0B" VerticalAlignment="Center" Margin="0,0,6,2" />
-                            <TextBlock Text="·" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,6,2" />
-                            <TextBlock Text="{Binding OutcomeLabel}" FontSize="11" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,8,2" />
-                            <TextBlock Text="{Binding VerdictLabel}" FontSize="11" FontWeight="Bold" Foreground="{Binding VerdictColor}" VerticalAlignment="Center" Margin="0,0,0,2" />
-                          </WrapPanel>
-                          <TextBlock Text="{Binding SummaryText}" FontSize="13" FontWeight="Medium" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding SimilarityText}" IsVisible="{Binding HasSimilarity}" FontSize="11" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding DetailText}" IsVisible="{Binding HasDetail}" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
-                        </StackPanel>
-
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                          <Button Content="✓ Acerto" Classes="secondary" Command="{Binding MarkCorrectCommand}" Padding="7,4" FontSize="11" />
-                          <Button Content="✗ Erro" Classes="secondary" Command="{Binding MarkIncorrectCommand}" Padding="7,4" FontSize="11" />
-                          <Button Content="⊘ Omissão" Classes="secondary" Command="{Binding MarkMissedCommand}" Padding="7,4" FontSize="11" />
-                          <Button Content="Limpar" Classes="secondary" Command="{Binding ClearVerdictCommand}" Padding="7,4" FontSize="11" />
-                        </StackPanel>
-                      </Grid>
+                      <StackPanel Spacing="3">
+                        <WrapPanel Orientation="Horizontal">
+                          <Border Background="{DynamicResource BadgeBg}" CornerRadius="4" Padding="6,1" Margin="0,0,6,2">
+                            <TextBlock Text="{Binding KindBadge}" FontSize="10.5" FontWeight="Bold" Foreground="{Binding KindBadgeColor}" />
+                          </Border>
+                          <TextBlock Text="{Binding TimestampLabel}" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,8,2" />
+                          <TextBlock Text="{Binding OriginLabel}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,6,2" />
+                          <TextBlock Text="·" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,6,2" />
+                          <TextBlock Text="{Binding ModeLabel}" FontSize="11" FontWeight="SemiBold" Foreground="#F59E0B" VerticalAlignment="Center" Margin="0,0,6,2" />
+                          <TextBlock Text="·" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" Margin="0,0,6,2" />
+                          <TextBlock Text="{Binding OutcomeLabel}" FontSize="11" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,0,2" />
+                        </WrapPanel>
+                        <TextBlock Text="{Binding SummaryText}" FontSize="13" FontWeight="Medium" TextWrapping="Wrap" />
+                        <TextBlock Text="{Binding DetailText}" IsVisible="{Binding HasDetail}" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                      </StackPanel>
                     </Border>
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>

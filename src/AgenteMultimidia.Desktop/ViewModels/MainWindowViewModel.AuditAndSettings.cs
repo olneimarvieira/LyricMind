@@ -256,7 +256,7 @@ public sealed partial class MainWindowViewModel
 
         AuditReportStatusMessage = notes.Count > 0
             ? string.Join(" · ", notes)
-            : "Linha do tempo mais recente no topo. Use os botões em cada item para julgar acertos, erros ou omissões.";
+            : "Linha do tempo somente leitura (mais recente no topo) cruzando Whisper, slides e versículos.";
     }
 
     private async Task EvaluateAuditEntryAsync(string eventId, AuditTimelineItemViewModel item, AuditVerdict verdict)

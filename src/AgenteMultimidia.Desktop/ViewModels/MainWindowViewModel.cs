@@ -542,7 +542,19 @@ public sealed partial class MainWindowViewModel : ObservableObject
                 SelectedSetupSection = idx;
             }
         });
-        ToggleShadowCommand = new RelayCommand(() => ShadowMode = !ShadowMode);
+        ToggleShadowCommand = new RelayCommand(() =>
+        {
+            if (ShadowMode && !IsHolyricsConnected)
+            {
+                const string msg = "Conecte o Holyrics em Setup antes de ativar o modo AO VIVO.";
+                DecisionReason = msg;
+                BibleStatusMessage = msg;
+                SetupMessage = msg;
+                return;
+            }
+
+            ShadowMode = !ShadowMode;
+        });
         TogglePauseCommand = new RelayCommand(TogglePause);
         ToggleHideTextCommand = new AsyncRelayCommand(ToggleHideTextAsync);
         PrevSlideCommand = new AsyncRelayCommand(() => GoToSlideManualAsync(_currentSlideIndex - 1));
@@ -931,6 +943,15 @@ public sealed partial class MainWindowViewModel : ObservableObject
         get => _shadowMode;
         set
         {
+            if (!value && !_isLoadingSettings && !_isHolyricsConnected)
+            {
+                const string msg = "Conecte o Holyrics em Setup antes de ativar o modo AO VIVO.";
+                DecisionReason = msg;
+                BibleStatusMessage = msg;
+                SetupMessage = msg;
+                return;
+            }
+
             if (SetField(ref _shadowMode, value))
             {
                 _holyrics.ShadowMode = value;
@@ -941,6 +962,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
 
                 RaisePropertyChanged(nameof(ShadowButtonText));
                 RaisePropertyChanged(nameof(ShadowButtonBg));
+                RaisePropertyChanged(nameof(ShadowButtonToolTip));
                 RaisePropertyChanged(nameof(OnAirLabel));
                 RaisePropertyChanged(nameof(OnAirBorderColor));
                 RaisePropertyChanged(nameof(OnAirLabelColor));
@@ -958,6 +980,11 @@ public sealed partial class MainWindowViewModel : ObservableObject
     }
 
     public string ShadowButtonText => ShadowMode ? "SHADOW MODE" : "AO VIVO";
+    public string ShadowButtonToolTip => !IsHolyricsConnected
+        ? "Modo AO VIVO bloqueado enquanto o Holyrics estiver desconectado. Conecte em Setup → Conexões & Áudio."
+        : (ShadowMode
+            ? "SHADOW MODE ativo (nenhum comando é enviado). Clique ou use Cmd/Ctrl+Shift+S para entrar AO VIVO."
+            : "AO VIVO (controlando Holyrics). Clique ou use Cmd/Ctrl+Shift+S para voltar ao SHADOW MODE.");
     public string OnAirLabel => ShadowMode ? "SIMULADO (SHADOW — NÃO PROJETA)" : "NO AR (HOLYRICS)";
     public string OnAirBorderColor => ShadowMode ? "#D97706" : "#10B981";
     public string OnAirLabelColor => ShadowMode ? "#FBBF24" : "#34D399";

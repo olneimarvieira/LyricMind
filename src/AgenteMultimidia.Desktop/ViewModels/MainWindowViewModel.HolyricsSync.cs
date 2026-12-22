@@ -24,6 +24,7 @@ public sealed partial class MainWindowViewModel
         _isHolyricsConnected = connected;
         ConnectionStatus = statusLabel;
         RaisePropertyChanged(nameof(IsHolyricsConnected));
+        RaisePropertyChanged(nameof(ShadowButtonToolTip));
         RaisePropertyChanged(nameof(EmptyWorshipStateText));
         RaisePropertyChanged(nameof(EmptySessionSongsText));
         if (!HasLoadedSong)
