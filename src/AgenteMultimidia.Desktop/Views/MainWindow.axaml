@@ -1,6 +1,9 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:AgenteMultimidia.Desktop.ViewModels"
+        xmlns:proj="using:AgenteMultimidia.Infrastructure.Projection"
         x:Class="AgenteMultimidia.Desktop.Views.MainWindow"
+        x:DataType="vm:MainWindowViewModel"
         Title="LyricMind"
         Icon="avares://AgenteMultimidia.Desktop/Assets/app-icon.png"
         Width="1200" Height="760"
@@ -116,8 +119,8 @@
               <ScrollViewer>
                 <ItemsControl ItemsSource="{Binding HolyricsSearchResults}">
                   <ItemsControl.ItemTemplate>
-                    <DataTemplate>
-                      <Button Command="{Binding $parent[Window].DataContext.SelectHolyricsSongCommand}"
+                    <DataTemplate x:DataType="proj:HolyricsSongSummary">
+                      <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectHolyricsSongCommand}"
                               CommandParameter="{Binding}"
                               HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
                               Background="Transparent" BorderThickness="0" CornerRadius="6" Padding="8,5" Margin="0,0,0,2">
@@ -138,8 +141,8 @@
                 <ScrollViewer>
                   <ItemsControl ItemsSource="{Binding SessionSongs}">
                     <ItemsControl.ItemTemplate>
-                      <DataTemplate>
-                        <Button Command="{Binding $parent[Window].DataContext.SelectHolyricsSongCommand}"
+                      <DataTemplate x:DataType="proj:HolyricsSongSummary">
+                        <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectHolyricsSongCommand}"
                                 CommandParameter="{Binding}"
                                 HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
                                 Background="Transparent" BorderThickness="0" CornerRadius="5" Padding="7,4" Margin="0,0,0,1">
@@ -168,8 +171,8 @@
             <ScrollViewer IsVisible="{Binding HasLoadedSong}">
               <ItemsControl ItemsSource="{Binding Slides}">
                 <ItemsControl.ItemTemplate>
-                  <DataTemplate>
-                    <Button Command="{Binding $parent[Window].DataContext.SelectSlideCommand}"
+                  <DataTemplate x:DataType="vm:SlideItemViewModel">
+                    <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectSlideCommand}"
                             CommandParameter="{Binding}"
                             HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
                             Background="{Binding BackgroundColor}" BorderBrush="{Binding BorderColor}" BorderThickness="1.5"
@@ -316,8 +319,8 @@
           <ScrollViewer>
             <ItemsControl ItemsSource="{Binding UsedBibleVerses}">
               <ItemsControl.ItemTemplate>
-                <DataTemplate>
-                  <Button Command="{Binding $parent[Window].DataContext.SelectUsedVerseCommand}"
+                <DataTemplate x:DataType="vm:UsedBibleVerseItem">
+                  <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectUsedVerseCommand}"
                           CommandParameter="{Binding}"
                           HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                           Background="{DynamicResource ItemBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1"
@@ -777,7 +780,7 @@
             <ScrollViewer>
               <ItemsControl ItemsSource="{Binding AuditTimeline}">
                 <ItemsControl.ItemTemplate>
-                  <DataTemplate>
+                  <DataTemplate x:DataType="vm:AuditTimelineItemViewModel">
                     <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,6">
                       <Grid ColumnDefinitions="*,Auto">
                         <StackPanel Grid.Column="0" Spacing="3" Margin="0,0,12,0">

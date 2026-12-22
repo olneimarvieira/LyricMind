@@ -152,7 +152,7 @@ flowchart LR
 
 | Ação Holyrics | Uso no LyricMind | Tipo / Observação |
 | :--- | :--- | :--- |
-| `GetCurrentPresentation` | Teste de conexão + sincronização automática a cada 2,5 s | Somente leitura (`include_slides=true` em músicas; indisponível em versículos) |
+| `GetCurrentPresentation` | Teste de conexão + sincronização automática em 2 níveis (2,5 s) | Somente leitura (`include_slides=false` leve em ticks estáveis; `include_slides=true` ao trocar música) |
 | `GetSong` | Fallback de slides e abertura a partir da busca (`{"id": "..."}`) | Somente leitura |
 | `SearchLyrics` | Busca manual de louvores por título/trecho (`{"text": "...", "lyrics": true}`) | Somente leitura (v2.19.0+) |
 | `ShowLyrics` | Abrir música pesquisada e reabrir música retida ao voltar da Palavra | Escrita (bloqueada em `SHADOW` / Pausa; sem retorno) |

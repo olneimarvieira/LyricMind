@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using AgenteMultimidia.Infrastructure.Audio;
+using AgenteMultimidia.Infrastructure.Persistence;
 using Whisper.net;
 using Whisper.net.Ggml;
 
@@ -161,26 +162,54 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
                 .GetGgmlModelAsync(GgmlType.LargeV3Turbo, QuantizationType.Q5_0, cancellationToken)
                 .ConfigureAwait(false);
 
-            await using (FileStream local = File.Create(tmpPath))
+            long downloadedBytes = 0;
+            try
             {
-                byte[] buffer = new byte[128 * 1024];
-                long total = 0;
-                long lastReportedMb = -1;
-                int read;
-                while ((read = await remote.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                await using (FileStream local = JsonSettingsStore.CreateRestrictiveFileStream(tmpPath))
                 {
-                    await local.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-                    total += read;
-                    long mb = total / (1024 * 1024);
-                    if (mb >= lastReportedMb + 15)
+                    byte[] buffer = new byte[128 * 1024];
+                    long lastReportedMb = -1;
+                    int read;
+                    while ((read = await remote.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
                     {
-                        lastReportedMb = mb;
-                        onEvent(new NativeWhisperEvent("status", $"Baixando Whisper.net (Q5_0): {mb} MB / ~574 MB..."));
+                        await local.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                        downloadedBytes += read;
+                        long mb = downloadedBytes / (1024 * 1024);
+                        if (mb >= lastReportedMb + 15)
+                        {
+                            lastReportedMb = mb;
+                            onEvent(new NativeWhisperEvent("status", $"Baixando Whisper.net (Q5_0): {mb} MB / ~574 MB..."));
+                        }
+                    }
+
+                    await local.FlushAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                // Validação mínima de integridade (~574 MB esperados; bloqueia arquivos truncados)
+                const long MinValidModelBytes = 150L * 1024 * 1024;
+                if (downloadedBytes < MinValidModelBytes)
+                {
+                    throw new InvalidDataException($"Download do modelo Whisper incompleto ({downloadedBytes / (1024 * 1024)} MB recebidos).");
+                }
+
+                File.Move(tmpPath, modelPath, overwrite: true);
+            }
+            catch
+            {
+                if (File.Exists(tmpPath))
+                {
+                    try
+                    {
+                        File.Delete(tmpPath);
+                    }
+                    catch
+                    {
+                        // Melhor esforço na limpeza do download parcial.
                     }
                 }
-            }
 
-            File.Move(tmpPath, modelPath, overwrite: true);
+                throw;
+            }
         }
 
         onEvent(new NativeWhisperEvent("status", "Carregando Whisper.net nativo (Metal/CPU)..."));
@@ -228,19 +257,28 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
             }
         }, CancellationToken.None);
 
-        float[] windowBuffer = new float[(int)(SampleRate * windowSeconds)];
+        int maxSamples = (int)(SampleRate * windowSeconds);
+        float[] windowBuffer = new float[maxSamples];
+        float[] preparedFullBuffer = new float[maxSamples];
         string prevText = string.Empty;
         string? activePrompt = null;
         WhisperProcessor? processor = null;
         Stopwatch clock = Stopwatch.StartNew();
+        double nextTickSeconds = stepSeconds;
         bool warnedNoSignal = false;
 
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                await Task.Delay(TimeSpan.FromSeconds(stepSeconds), cancellationToken).ConfigureAwait(false);
+                double waitSeconds = nextTickSeconds - clock.Elapsed.TotalSeconds;
+                if (waitSeconds > 0.01)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(waitSeconds), cancellationToken).ConfigureAwait(false);
+                }
+
                 double nowSec = clock.Elapsed.TotalSeconds;
+                nextTickSeconds = Math.Max(nextTickSeconds + stepSeconds, nowSec + 0.12);
 
                 int count = capture.CopyLatestWindow(windowBuffer, out float windowRms, out float recentRms);
                 float effectiveRms = Math.Max(windowRms, recentRms);
@@ -269,8 +307,16 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
                     activePrompt = desiredPrompt;
                 }
 
-                float[] slice = PrepareSamplesForWhisper(windowBuffer, count);
+                // Reutiliza `preparedFullBuffer` quando a janela de 4s já está cheia (99% do culto — zero alocação de 256 KB por ciclo!)
+                float[] slice = PrepareSamplesForWhisper(windowBuffer, preparedFullBuffer, count);
                 (string fullText, double latMs) = await TranscribeAsync(processor, slice, cancellationToken).ConfigureAwait(false);
+
+                // Se a inferência demorou mais que o esperado, reajusta o próximo tick sem empilhar chamadas
+                double afterInferSec = clock.Elapsed.TotalSeconds;
+                if (nextTickSeconds < afterInferSec + 0.10)
+                {
+                    nextTickSeconds = afterInferSec + 0.10;
+                }
 
                 if (string.IsNullOrWhiteSpace(fullText))
                 {
@@ -325,7 +371,11 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
         (float[] samples, byte[] clipWavBytes) = ReadWavSlice16kMono(wavPath, startSeconds, durationSeconds);
         double clipDuration = samples.Length / (double)SampleRate;
         string tmpWav = Path.Combine(Path.GetTempPath(), $"lyricmind_play_{Guid.NewGuid():N}.wav");
-        await File.WriteAllBytesAsync(tmpWav, clipWavBytes, cancellationToken).ConfigureAwait(false);
+        await using (FileStream tmpStream = JsonSettingsStore.CreateRestrictiveFileStream(tmpWav))
+        {
+            await tmpStream.WriteAsync(clipWavBytes, cancellationToken).ConfigureAwait(false);
+            await tmpStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
 
         Process? player = null;
         using WhisperProcessor processor = BuildProcessor(_factory, CleanPrompt(promptText));
@@ -334,13 +384,14 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
         {
             if (playAudio && RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && File.Exists("/usr/bin/afplay"))
             {
-                player = Process.Start(new ProcessStartInfo
+                ProcessStartInfo afplayPsi = new()
                 {
                     FileName = "/usr/bin/afplay",
-                    Arguments = $"\"{tmpWav}\"",
                     UseShellExecute = false,
                     CreateNoWindow = true
-                });
+                };
+                afplayPsi.ArgumentList.Add(tmpWav);
+                player = Process.Start(afplayPsi);
             }
 
             onEvent(new NativeWhisperEvent("status", $"Tocando culto real ({clipDuration:0}s) via Whisper.net nativo..."));
@@ -461,13 +512,13 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
         return Math.Clamp(Math.Sqrt(rms) * 210.0, 2.0, 100.0);
     }
 
-    private static float[] PrepareSamplesForWhisper(float[] buffer, int count)
+    private static float[] PrepareSamplesForWhisper(float[] source, float[] reusableFullBuffer, int count)
     {
-        float[] copy = new float[count];
+        float[] target = count == reusableFullBuffer.Length ? reusableFullBuffer : new float[count];
         float peak = 0f;
         for (int i = 0; i < count; i++)
         {
-            float abs = MathF.Abs(buffer[i]);
+            float abs = MathF.Abs(source[i]);
             if (abs > peak)
             {
                 peak = abs;
@@ -478,10 +529,10 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
         float gain = peak is > 0.001f and < 0.25f ? Math.Min(6.0f, 0.35f / peak) : 1.0f;
         for (int i = 0; i < count; i++)
         {
-            copy[i] = Math.Clamp(buffer[i] * gain, -1.0f, 1.0f);
+            target[i] = Math.Clamp(source[i] * gain, -1.0f, 1.0f);
         }
 
-        return copy;
+        return target;
     }
 
     private static WhisperProcessor BuildProcessor(WhisperFactory factory, string? prompt)

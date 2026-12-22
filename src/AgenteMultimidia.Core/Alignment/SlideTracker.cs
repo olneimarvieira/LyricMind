@@ -313,10 +313,10 @@ public sealed class SlideTracker
         // 2C. Via expressa de retorno pelo início pré-indexado de slide anterior (`target < CurrentIndex`):
         //     Roda ANTES da checagem de `ranking.BestIndex == CurrentIndex` para que palavras remanescentes
         //     do slide atual em `_window` não segurem o retorno por 1 tick extra.
-        //     Exige abertura única (>= 4 palavras, >= 2 de conteúdo, >= 84%), margem clara sobre o slide atual/próximo
-        //     e ausência de conflito com eco de cauda do slide recém-deixado.
-        if (hasFreshWords && windowWords.Length >= 4
-            && TryMatchBackwardUniqueOpening(windowWords, freshTokens, out int fastReturnTarget, out double fastReturnScore))
+        //     Suporta aberturas únicas (3 palavras fortes no modo antecipação ou 4 palavras) e, no modo antecipação,
+        //     também refrões repetidos (voltando ao exemplar anterior mais próximo fora da guarda de recuo imediato).
+        if (hasFreshWords && windowWords.Length >= 3
+            && TryMatchBackwardUniqueOpening(windowWords, freshTokens, chunk.TimestampSeconds, out int fastReturnTarget, out double fastReturnScore))
         {
             return CommitTransition(
                 AlignmentAction.Jump,
@@ -907,7 +907,7 @@ public sealed class SlideTracker
     private void BuildUniqueOpeningIndex()
     {
         _uniqueOpenings.Clear();
-        Dictionary<int, (string[] Tokens, string Text)> candidates = [];
+        Dictionary<int, (string[] Tokens, string Text, string[]? Short3Tokens)> candidates = [];
 
         foreach (Slide slide in _song.Items)
         {
@@ -940,12 +940,26 @@ public sealed class SlideTracker
                 continue;
             }
 
-            candidates[slide.Index] = (openTokens, openText);
+            // Pré-computa também o prefixo ultra-rápido de 3 palavras quando há >= 2 palavras de conteúdo e >= 12 caracteres
+            string[]? short3 = null;
+            if (CountContentWords(tokens.AsSpan(0, 3)) >= 2)
+            {
+                string short3Text = string.Join(' ', tokens[..3]);
+                if (short3Text.Length >= 12 && TextNormalizer.PartialSimilarity(short3Text, ownTail) < 0.65)
+                {
+                    short3 = tokens[..3];
+                }
+            }
+
+            candidates[slide.Index] = (openTokens, openText, short3);
         }
 
-        foreach ((int idx, (string[] openTokens, string openText)) in candidates)
+        foreach ((int idx, (string[] openTokens, string openText, string[]? short3)) in candidates)
         {
             bool isUnique = true;
+            bool isShort3Unique = short3 is not null;
+            string? short3Text = short3 is not null ? string.Join(' ', short3) : null;
+
             foreach (Slide other in _song.Items)
             {
                 if (other.Index == idx || !_slideTokens.TryGetValue(other.Index, out string[]? otherTokens) || otherTokens.Length < 3)
@@ -958,20 +972,31 @@ public sealed class SlideTracker
                 if (TextNormalizer.PartialSimilarity(openText, otherOpenText) >= 0.78)
                 {
                     isUnique = false;
-                    break;
+                }
+
+                if (isShort3Unique && short3Text is not null)
+                {
+                    string otherShortText = string.Join(' ', otherTokens[..Math.Min(4, otherTokens.Length)]);
+                    if (TextNormalizer.PartialSimilarity(short3Text, otherShortText) >= 0.75)
+                    {
+                        isShort3Unique = false;
+                    }
                 }
             }
 
-            if (isUnique)
-            {
-                _uniqueOpenings.Add(new SlideOpeningIndexEntry(idx, openTokens, openText));
-            }
+            _uniqueOpenings.Add(new SlideOpeningIndexEntry(
+                idx,
+                openTokens,
+                openText,
+                IsUniqueOpening: isUnique,
+                Short3OpeningTokens: isShort3Unique ? short3 : null));
         }
     }
 
     private bool TryMatchBackwardUniqueOpening(
         string[] windowWords,
         string[] freshTokens,
+        double timestampSeconds,
         out int bestTargetIndex,
         out double bestScore)
     {
@@ -1003,71 +1028,143 @@ public sealed class SlideTracker
                 continue;
             }
 
-            ReadOnlySpan<string> openSpan = entry.OpeningTokens;
-            if (windowWords.Length < openSpan.Length || !FreshTokensTouchSpan(freshTokens, openSpan))
+            // Para refrões repetidos (`!entry.IsUniqueOpening`), só permite retorno rápido em 1 chunk quando
+            // a antecipação está ativa E não é o slide que acabou de ser deixado dentro da guarda de recuo.
+            if (!entry.IsUniqueOpening)
             {
+                if (!_options.EnableAnticipation)
+                {
+                    continue;
+                }
+
+                bool isImmediateRecentBackward = entry.SlideIndex == _recentlyLeftSlideIndex
+                    && _recentlyLeftSeconds > -1e8
+                    && (timestampSeconds - _recentlyLeftSeconds) < _options.RecentBackwardGuardSeconds;
+                if (isImmediateRecentBackward)
+                {
+                    continue;
+                }
+            }
+
+            // Avalia abertura padrão (4-5 palavras) e, quando antecipação está ativa, abertura curta única de 3 palavras fortes
+            if (TryEvaluateOpeningSpan(
+                    entry.OpeningTokens,
+                    minConfidence: _options.BackwardOpeningJumpConfidence,
+                    minMargin: 0.20,
+                    windowWords,
+                    freshTokens,
+                    currentText,
+                    nextText,
+                    recentTailText,
+                    out double fullOpenScore))
+            {
+                // Em empate (ex.: refrão repetido em múltiplos índices anteriores), escolhe o índice anterior MAIS PRÓXIMO (`entry.SlideIndex > bestTargetIndex`)
+                bool better = fullOpenScore > bestScore + 0.02
+                    || (Math.Abs(fullOpenScore - bestScore) <= 0.02 && (bestTargetIndex < 0 || entry.SlideIndex > bestTargetIndex));
+                if (better)
+                {
+                    bestScore = fullOpenScore;
+                    bestTargetIndex = entry.SlideIndex;
+                }
+
                 continue;
             }
 
-            // Escaneia sub-janelas compactas nos últimos até 9 tokens de `windowWords` para capturar
-            // tanto um chunk curto (4 palavras: "ao romper da nova") quanto um chunk mais longo
-            // (6-8 palavras: "ao romper da nova aurora ergue se") no mesmo tick do Whisper.
-            int scanStart = Math.Max(0, windowWords.Length - Math.Max(openSpan.Length + 5, 9));
-            int maxSpan = Math.Min(openSpan.Length + 1, windowWords.Length - scanStart);
-            for (int wLen = openSpan.Length; wLen <= maxSpan; wLen++)
+            if (_options.EnableAnticipation
+                && entry.Short3OpeningTokens is { } short3Span
+                && TryEvaluateOpeningSpan(
+                    short3Span,
+                    minConfidence: 0.90,
+                    minMargin: 0.25,
+                    windowWords,
+                    freshTokens,
+                    currentText,
+                    nextText,
+                    recentTailText,
+                    out double short3Score))
             {
-                for (int start = scanStart; start <= windowWords.Length - wLen; start++)
+                bool better = short3Score > bestScore + 0.02
+                    || (Math.Abs(short3Score - bestScore) <= 0.02 && (bestTargetIndex < 0 || entry.SlideIndex > bestTargetIndex));
+                if (better)
                 {
-                    ReadOnlySpan<string> spoken = windowWords.AsSpan(start, wLen);
-                    (double sumSim, int matchedCount, int contentMatched) = AlignTokensOrdered(spoken, openSpan);
-                    int minMatches = Math.Max(3, openSpan.Length - 1);
-                    if (matchedCount < minMatches || contentMatched < 2)
-                    {
-                        continue;
-                    }
-
-                    double score = sumSim / openSpan.Length;
-                    if (wLen > openSpan.Length)
-                    {
-                        score = Math.Max(0.0, score - 0.03);
-                    }
-
-                    if (score < _options.BackwardOpeningJumpConfidence)
-                    {
-                        continue;
-                    }
-
-                    string spokenStr = string.Join(' ', spoken.ToArray());
-                    double currentConflict = string.IsNullOrWhiteSpace(currentText)
-                        ? 0.0
-                        : TextNormalizer.PartialSimilarity(spokenStr, currentText);
-                    double nextConflict = string.IsNullOrWhiteSpace(nextText)
-                        ? 0.0
-                        : TextNormalizer.PartialSimilarity(spokenStr, nextText);
-                    if ((score - Math.Max(currentConflict, nextConflict)) < 0.22)
-                    {
-                        continue;
-                    }
-
-                    // Nunca confunde eco atrasado da cauda do slide recém-deixado com retorno pelo início
-                    if (!string.IsNullOrWhiteSpace(recentTailText)
-                        && TextNormalizer.PartialSimilarity(spokenStr, recentTailText) >= 0.55)
-                    {
-                        continue;
-                    }
-
-                    bool better = score > bestScore + 0.02
-                        || (Math.Abs(score - bestScore) <= 0.02 && (bestTargetIndex < 0 || entry.SlideIndex > bestTargetIndex));
-                    if (better)
-                    {
-                        bestScore = score;
-                        bestTargetIndex = entry.SlideIndex;
-                    }
+                    bestScore = short3Score;
+                    bestTargetIndex = entry.SlideIndex;
                 }
             }
         }
 
         return bestTargetIndex >= 0;
+    }
+
+    private static bool TryEvaluateOpeningSpan(
+        ReadOnlySpan<string> openSpan,
+        double minConfidence,
+        double minMargin,
+        string[] windowWords,
+        string[] freshTokens,
+        string currentText,
+        string? nextText,
+        string? recentTailText,
+        out double matchedScore)
+    {
+        matchedScore = 0.0;
+        if (windowWords.Length < openSpan.Length || !FreshTokensTouchSpan(freshTokens, openSpan))
+        {
+            return false;
+        }
+
+        int scanStart = Math.Max(0, windowWords.Length - Math.Max(openSpan.Length + 5, 9));
+        int maxSpan = Math.Min(openSpan.Length + 1, windowWords.Length - scanStart);
+        int minRequiredMatches = openSpan.Length <= 3 ? 3 : Math.Max(3, openSpan.Length - 1);
+
+        for (int wLen = openSpan.Length; wLen <= maxSpan; wLen++)
+        {
+            for (int start = scanStart; start <= windowWords.Length - wLen; start++)
+            {
+                ReadOnlySpan<string> spoken = windowWords.AsSpan(start, wLen);
+                (double sumSim, int matchedCount, int contentMatched) = AlignTokensOrdered(spoken, openSpan);
+                if (matchedCount < minRequiredMatches || contentMatched < 2)
+                {
+                    continue;
+                }
+
+                double score = sumSim / openSpan.Length;
+                if (wLen > openSpan.Length)
+                {
+                    score = Math.Max(0.0, score - 0.03);
+                }
+
+                if (score < minConfidence)
+                {
+                    continue;
+                }
+
+                string spokenStr = string.Join(' ', spoken.ToArray());
+                double currentConflict = string.IsNullOrWhiteSpace(currentText)
+                    ? 0.0
+                    : TextNormalizer.PartialSimilarity(spokenStr, currentText);
+                double nextConflict = string.IsNullOrWhiteSpace(nextText)
+                    ? 0.0
+                    : TextNormalizer.PartialSimilarity(spokenStr, nextText);
+                if ((score - Math.Max(currentConflict, nextConflict)) < minMargin)
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(recentTailText)
+                    && TextNormalizer.PartialSimilarity(spokenStr, recentTailText) >= 0.55)
+                {
+                    continue;
+                }
+
+                if (score > matchedScore)
+                {
+                    matchedScore = score;
+                }
+            }
+        }
+
+        return matchedScore >= minConfidence;
     }
 
     private static int CountContentWords(ReadOnlySpan<string> tokens)
@@ -1084,7 +1181,12 @@ public sealed class SlideTracker
         return count;
     }
 
-    private sealed record SlideOpeningIndexEntry(int SlideIndex, string[] OpeningTokens, string OpeningText);
+    private sealed record SlideOpeningIndexEntry(
+        int SlideIndex,
+        string[] OpeningTokens,
+        string OpeningText,
+        bool IsUniqueOpening,
+        string[]? Short3OpeningTokens);
 
     private static bool FreshTokensTouchSpan(string[] freshTokens, ReadOnlySpan<string> targetSpan)
     {
@@ -1125,45 +1227,66 @@ public sealed class SlideTracker
     {
         int n = queryTokens.Length;
         int m = targetTokens.Length;
-        double[,] scoreDp = new double[n + 1, m + 1];
-        int[,] countDp = new int[n + 1, m + 1];
-        int[,] contentDp = new int[n + 1, m + 1];
+        if (n == 0 || m == 0)
+        {
+            return (0.0, 0, 0);
+        }
+
+        int stride = m + 1;
+        Span<double> prevScore = stride <= 65 ? stackalloc double[stride] : new double[stride];
+        Span<double> currScore = stride <= 65 ? stackalloc double[stride] : new double[stride];
+        Span<int> prevCount = stride <= 65 ? stackalloc int[stride] : new int[stride];
+        Span<int> currCount = stride <= 65 ? stackalloc int[stride] : new int[stride];
+        Span<int> prevContent = stride <= 65 ? stackalloc int[stride] : new int[stride];
+        Span<int> currContent = stride <= 65 ? stackalloc int[stride] : new int[stride];
+
+        prevScore.Clear();
+        prevCount.Clear();
+        prevContent.Clear();
 
         for (int i = 1; i <= n; i++)
         {
+            currScore[0] = 0.0;
+            currCount[0] = 0;
+            currContent[0] = 0;
+
             for (int j = 1; j <= m; j++)
             {
-                double bestScore = scoreDp[i - 1, j];
-                int bestCount = countDp[i - 1, j];
-                int bestContent = contentDp[i - 1, j];
+                double bestScore = prevScore[j];
+                int bestCount = prevCount[j];
+                int bestContent = prevContent[j];
 
-                if (scoreDp[i, j - 1] > bestScore)
+                if (currScore[j - 1] > bestScore)
                 {
-                    bestScore = scoreDp[i, j - 1];
-                    bestCount = countDp[i, j - 1];
-                    bestContent = contentDp[i, j - 1];
+                    bestScore = currScore[j - 1];
+                    bestCount = currCount[j - 1];
+                    bestContent = currContent[j - 1];
                 }
 
                 double sim = TextNormalizer.TokenFuzzySimilarity(queryTokens[i - 1], targetTokens[j - 1]);
                 if (sim >= 0.75)
                 {
-                    double diag = scoreDp[i - 1, j - 1] + sim;
+                    double diag = prevScore[j - 1] + sim;
                     if (diag > bestScore)
                     {
                         bestScore = diag;
-                        bestCount = countDp[i - 1, j - 1] + 1;
-                        bestContent = contentDp[i - 1, j - 1]
+                        bestCount = prevCount[j - 1] + 1;
+                        bestContent = prevContent[j - 1]
                             + (Math.Max(queryTokens[i - 1].Length, targetTokens[j - 1].Length) >= 4 ? 1 : 0);
                     }
                 }
 
-                scoreDp[i, j] = bestScore;
-                countDp[i, j] = bestCount;
-                contentDp[i, j] = bestContent;
+                currScore[j] = bestScore;
+                currCount[j] = bestCount;
+                currContent[j] = bestContent;
             }
+
+            currScore.CopyTo(prevScore);
+            currCount.CopyTo(prevCount);
+            currContent.CopyTo(prevContent);
         }
 
-        return (scoreDp[n, m], countDp[n, m], contentDp[n, m]);
+        return (prevScore[m], prevCount[m], prevContent[m]);
     }
 
     private static bool TailAppearsEarlierInSlide(string[] slideTokens, int tailLen)

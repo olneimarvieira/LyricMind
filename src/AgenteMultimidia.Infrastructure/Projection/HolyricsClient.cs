@@ -38,13 +38,28 @@ public sealed record HolyricsSongSummary(
 /// </summary>
 public sealed partial class HolyricsClient : IProjectionController
 {
+    private sealed record EndpointConfig(string BaseUrl, string Token);
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly string[] LocalHostSuffixes =
+    [
+        ".local",
+        ".lan",
+        ".internal",
+        ".home",
+        ".intranet",
+        ".localdomain",
+        ".arpa"
+    ];
+
     private readonly HttpClient _http;
-    private string _baseUrl = string.Empty;
-    private string _token = string.Empty;
+    private volatile EndpointConfig _endpoint = new(string.Empty, string.Empty);
 
     [GeneratedRegex(@"([?&]token=)[^&\s""']+", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex TokenQueryRegex();
+
+    [GeneratedRegex(@"(https?://)([^/\s:@]+:[^/\s@]+@)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex UrlUserInfoRegex();
 
     [GeneratedRegex(@"<br\s*/?>", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex HtmlBreakRegex();
@@ -61,12 +76,19 @@ public sealed partial class HolyricsClient : IProjectionController
 
     public string Name => "Holyrics (HTTP API)";
     public bool ShadowMode { get; set; }
-    public string NormalizedBaseUrl => _baseUrl;
+    /// <summary>
+    /// Por segurança, `http://` sem criptografia é permitido apenas em hosts locais / LAN da igreja
+    /// (localhost, RFC1918 10.x / 172.16-31.x / 192.168.x, link-local, Tailscale/CGNAT 100.64-127.x e nomes locais),
+    /// evitando enviar `?token=` em texto aberto pela internet pública. Use `https://` para acesso remoto externo.
+    /// </summary>
+    public bool AllowInsecureRemoteHttp { get; set; }
+    public string NormalizedBaseUrl => _endpoint.BaseUrl;
 
     public void Configure(string? baseUrl, string? token)
     {
-        _baseUrl = NormalizeBaseUrl(baseUrl);
-        _token = (token ?? string.Empty).Trim();
+        string normalizedUrl = NormalizeBaseUrl(baseUrl);
+        string cleanToken = (token ?? string.Empty).Trim();
+        _endpoint = new EndpointConfig(normalizedUrl, cleanToken);
     }
 
     /// <summary>
@@ -105,16 +127,134 @@ public sealed partial class HolyricsClient : IProjectionController
     }
 
     /// <summary>
-    /// Remove qualquer valor de token em query strings antes de exibir mensagens de diagnóstico na UI.
+    /// Remove valores de token em query strings, credenciais `user:pass@` em URLs e, opcionalmente,
+    /// o próprio valor literal do token configurado antes de exibir mensagens de diagnóstico.
     /// </summary>
-    public static string SanitizeMessage(string? message)
+    public static string SanitizeMessage(string? message, string? literalToken = null)
     {
         if (string.IsNullOrWhiteSpace(message))
         {
             return string.Empty;
         }
 
-        return TokenQueryRegex().Replace(message, "$1***");
+        string cleaned = TokenQueryRegex().Replace(message, "$1***");
+        cleaned = UrlUserInfoRegex().Replace(cleaned, "$1***@");
+        if (!string.IsNullOrWhiteSpace(literalToken) && literalToken.Trim().Length >= 4)
+        {
+            string trimmedToken = literalToken.Trim();
+            cleaned = cleaned.Replace(trimmedToken, "***", StringComparison.Ordinal);
+            string escapedToken = Uri.EscapeDataString(trimmedToken);
+            if (!string.Equals(escapedToken, trimmedToken, StringComparison.Ordinal))
+            {
+                cleaned = cleaned.Replace(escapedToken, "***", StringComparison.Ordinal);
+            }
+        }
+
+        return cleaned;
+    }
+
+    /// <summary>
+    /// Verifica se o destino HTTP é seguro para envio do token do Holyrics:
+    /// - `https://` é sempre permitido.
+    /// - `http://` é permitido para `localhost`/loopback, qualquer IP privado/LAN da igreja
+    ///   (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, link-local `169.254.0.0/16`, VPN/Tailscale `100.64.0.0/10`,
+    ///   IPv6 local `fc00::/7` e `fe80::/10`) e nomes de host locais (`pc-cabine`, `*.local`, `*.lan`, etc.).
+    /// - Bloqueia `http://` para IPs públicos roteáveis ou domínios públicos da internet (a menos que `allowInsecureRemoteHttp` seja true).
+    /// </summary>
+    public static bool IsEndpointAllowed(Uri uri, bool allowInsecureRemoteHttp, out string? blockReason)
+    {
+        ArgumentNullException.ThrowIfNull(uri);
+        blockReason = null;
+
+        if (uri.Scheme == Uri.UriSchemeHttps)
+        {
+            return true;
+        }
+
+        if (uri.Scheme != Uri.UriSchemeHttp)
+        {
+            blockReason = "Esquema de URL não suportado (use http:// na rede local ou https://).";
+            return false;
+        }
+
+        if (allowInsecureRemoteHttp || IsLocalOrChurchLanHost(uri))
+        {
+            return true;
+        }
+
+        blockReason =
+            "Conexão HTTP sem criptografia bloqueada para endereço externo à rede local (evita expor o token do Holyrics na internet). " +
+            "Use o IP local da cabine (ex.: 192.168.x.x, 10.x.x.x, 172.16-31.x.x ou .local) ou https://.";
+        return false;
+    }
+
+    private static bool IsLocalOrChurchLanHost(Uri uri)
+    {
+        if (uri.IsLoopback)
+        {
+            return true;
+        }
+
+        string host = uri.DnsSafeHost.Trim().TrimEnd('.');
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (IPAddress.TryParse(host, out IPAddress? ip))
+        {
+            if (IPAddress.IsLoopback(ip))
+            {
+                return true;
+            }
+
+            if (ip.IsIPv4MappedToIPv6)
+            {
+                ip = ip.MapToIPv4();
+            }
+
+            if (ip.AddressFamily == AddressFamily.InterNetwork)
+            {
+                byte[] b = ip.GetAddressBytes();
+                return b[0] == 10                                              // 10.0.0.0/8 (LAN Classe A)
+                    || b[0] == 127                                             // 127.0.0.0/8 (Loopback)
+                    || (b[0] == 172 && b[1] is >= 16 and <= 31)                // 172.16.0.0/12 (LAN Classe B)
+                    || (b[0] == 192 && b[1] == 168)                            // 192.168.0.0/16 (LAN Classe C)
+                    || (b[0] == 169 && b[1] == 254)                            // 169.254.0.0/16 (Link-local)
+                    || (b[0] == 100 && b[1] is >= 64 and <= 127);              // 100.64.0.0/10 (Tailscale / ZeroTier / CGNAT)
+            }
+
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                byte[] b = ip.GetAddressBytes();
+                bool isUniqueLocal = (b[0] & 0xFE) == 0xFC;                    // fc00::/7 (ULA)
+                bool isLinkLocal = b[0] == 0xFE && (b[1] & 0xC0) == 0x80;      // fe80::/10
+                return isUniqueLocal || isLinkLocal;
+            }
+
+            return false;
+        }
+
+        // Hostname sem ponto (ex.: "pc-cabine", "holyrics-pc") ou sufixo mDNS/LAN local (ex.: "cabine.local")
+        if (!host.Contains('.', StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        foreach (string suffix in LocalHostSuffixes)
+        {
+            if (host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public async Task<bool> TestConnectionAsync(CancellationToken cancellationToken = default)
@@ -125,8 +265,9 @@ public sealed partial class HolyricsClient : IProjectionController
 
     public async Task<HolyricsConnectionResult> TestConnectionDetailedAsync(CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(_baseUrl)
-            || !Uri.TryCreate(_baseUrl, UriKind.Absolute, out Uri? baseUri)
+        EndpointConfig endpoint = _endpoint;
+        if (string.IsNullOrWhiteSpace(endpoint.BaseUrl)
+            || !Uri.TryCreate(endpoint.BaseUrl, UriKind.Absolute, out Uri? baseUri)
             || (baseUri.Scheme != Uri.UriSchemeHttp && baseUri.Scheme != Uri.UriSchemeHttps))
         {
             return new HolyricsConnectionResult(
@@ -135,7 +276,12 @@ public sealed partial class HolyricsClient : IProjectionController
                 "URL do Holyrics inválida ou vazia. Exemplo: http://192.168.1.50:8091");
         }
 
-        string url = BuildActionUrl("GetCurrentPresentation");
+        if (!IsEndpointAllowed(baseUri, AllowInsecureRemoteHttp, out string? blockReason))
+        {
+            return new HolyricsConnectionResult(false, null, blockReason!);
+        }
+
+        string url = BuildActionUrl(endpoint, "GetCurrentPresentation");
 
         try
         {
@@ -156,11 +302,11 @@ public sealed partial class HolyricsClient : IProjectionController
                         $"Holyrics respondeu HTTP {code} ({response.ReasonPhrase ?? response.StatusCode.ToString()})."
                 };
 
-                string? detail = ExtractErrorMessage(body);
+                string? detail = ExtractErrorMessage(body, endpoint.Token);
                 return new HolyricsConnectionResult(false, code, summary, detail);
             }
 
-            if (TryDetectApiError(body, out string? apiError))
+            if (TryDetectApiError(body, endpoint.Token, out string? apiError))
             {
                 return new HolyricsConnectionResult(
                     false,
@@ -194,7 +340,7 @@ public sealed partial class HolyricsClient : IProjectionController
                 SocketError.HostNotFound =>
                     "Host não encontrado. Confira o endereço IPv4 informado.",
                 _ =>
-                    $"Erro de rede ao conectar ao Holyrics: {SanitizeMessage(ex.Message)}"
+                    $"Erro de rede ao conectar ao Holyrics: {SanitizeMessage(ex.Message, endpoint.Token)}"
             };
 
             string? detail = socketEx?.SocketErrorCode is SocketError.HostUnreachable or SocketError.NetworkUnreachable or SocketError.AccessDenied
@@ -210,7 +356,7 @@ public sealed partial class HolyricsClient : IProjectionController
             return new HolyricsConnectionResult(
                 false,
                 null,
-                $"URL inválida para o Holyrics: {SanitizeMessage(ex.Message)}");
+                $"URL inválida para o Holyrics: {SanitizeMessage(ex.Message, endpoint.Token)}");
         }
     }
 
@@ -229,7 +375,7 @@ public sealed partial class HolyricsClient : IProjectionController
         CancellationToken cancellationToken = default)
     {
         string? raw = await GetCurrentPresentationJsonAsync(includeSlides, cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(raw) || TryDetectApiError(raw, out _))
+        if (string.IsNullOrWhiteSpace(raw) || TryDetectApiError(raw, _endpoint.Token, out _))
         {
             return null;
         }
@@ -319,7 +465,7 @@ public sealed partial class HolyricsClient : IProjectionController
     {
         // API oficial do Holyrics (GetSong): POST /api/GetSong espera {"id": "..."}
         string? raw = await SendAsync("GetSong", new { id = songId }, mutating: false, cancellationToken).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(raw) || TryDetectApiError(raw, out _))
+        if (string.IsNullOrWhiteSpace(raw) || TryDetectApiError(raw, _endpoint.Token, out _))
         {
             return null;
         }
@@ -373,7 +519,7 @@ public sealed partial class HolyricsClient : IProjectionController
             mutating: false,
             cancellationToken).ConfigureAwait(false);
 
-        if (string.IsNullOrWhiteSpace(raw) || TryDetectApiError(raw, out _))
+        if (string.IsNullOrWhiteSpace(raw) || TryDetectApiError(raw, _endpoint.Token, out _))
         {
             return [];
         }
@@ -489,8 +635,8 @@ public sealed partial class HolyricsClient : IProjectionController
             cancellationToken);
     }
 
-    private string BuildActionUrl(string action) =>
-        $"{_baseUrl}/api/{action}?token={Uri.EscapeDataString(_token)}";
+    private static string BuildActionUrl(EndpointConfig endpoint, string action) =>
+        $"{endpoint.BaseUrl}/api/{action}?token={Uri.EscapeDataString(endpoint.Token)}";
 
     private static HttpRequestMessage CreateJsonPostRequest(string url, object payload)
     {
@@ -516,18 +662,24 @@ public sealed partial class HolyricsClient : IProjectionController
             return null;
         }
 
-        if (string.IsNullOrWhiteSpace(_baseUrl))
+        EndpointConfig endpoint = _endpoint;
+        if (string.IsNullOrWhiteSpace(endpoint.BaseUrl) || !Uri.TryCreate(endpoint.BaseUrl, UriKind.Absolute, out Uri? baseUri))
         {
             throw new InvalidOperationException("URL base do Holyrics não configurada.");
         }
 
-        string url = BuildActionUrl(action);
+        if (!IsEndpointAllowed(baseUri, AllowInsecureRemoteHttp, out string? blockReason))
+        {
+            throw new HttpRequestException(blockReason);
+        }
+
+        string url = BuildActionUrl(endpoint, action);
         using HttpRequestMessage request = CreateJsonPostRequest(url, payload);
         using HttpResponseMessage response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
         string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
-            string? detail = ExtractErrorMessage(body);
+            string? detail = ExtractErrorMessage(body, endpoint.Token);
             string suffix = string.IsNullOrWhiteSpace(detail) ? string.Empty : $" — {detail}";
             throw new HttpRequestException(
                 $"Holyrics retornou HTTP {(int)response.StatusCode} ({response.ReasonPhrase ?? response.StatusCode.ToString()}) na ação {action}{suffix}.",
@@ -535,7 +687,7 @@ public sealed partial class HolyricsClient : IProjectionController
                 statusCode: response.StatusCode);
         }
 
-        if (TryDetectApiError(body, out string? apiError))
+        if (TryDetectApiError(body, endpoint.Token, out string? apiError))
         {
             throw new HttpRequestException(
                 $"Holyrics retornou erro da API na ação {action} (HTTP {(int)response.StatusCode}): {apiError}",
@@ -559,7 +711,7 @@ public sealed partial class HolyricsClient : IProjectionController
         return null;
     }
 
-    private static bool TryDetectApiError(string body, out string? errorMessage)
+    private static bool TryDetectApiError(string body, string? literalToken, out string? errorMessage)
     {
         errorMessage = null;
         if (string.IsNullOrWhiteSpace(body))
@@ -582,7 +734,7 @@ public sealed partial class HolyricsClient : IProjectionController
                 if (!status.Equals("ok", StringComparison.OrdinalIgnoreCase)
                     && !status.Equals("success", StringComparison.OrdinalIgnoreCase))
                 {
-                    errorMessage = ExtractErrorMessage(body) ?? $"status={status}";
+                    errorMessage = ExtractErrorMessage(body, literalToken) ?? $"status={SanitizeMessage(status, literalToken)}";
                     return true;
                 }
             }
@@ -595,7 +747,7 @@ public sealed partial class HolyricsClient : IProjectionController
         return false;
     }
 
-    private static string? ExtractErrorMessage(string body)
+    private static string? ExtractErrorMessage(string body, string? literalToken)
     {
         if (string.IsNullOrWhiteSpace(body))
         {
@@ -614,7 +766,7 @@ public sealed partial class HolyricsClient : IProjectionController
                         string? val = el.GetString();
                         if (!string.IsNullOrWhiteSpace(val))
                         {
-                            return SanitizeMessage(val);
+                            return SanitizeMessage(val, literalToken);
                         }
                     }
                 }

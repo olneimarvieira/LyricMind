@@ -151,6 +151,9 @@ public sealed partial class BibleReferenceParser
     [GeneratedRegex(@"\b(nvi|ara|acf|ntlh|aa|arc|nvt|kjv)\b", RegexOptions.Compiled)]
     private static partial Regex VersionRegex();
 
+    [GeneratedRegex(@"\bj[oó]\s+\d", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex JobDigitRegex();
+
     private readonly double _contextTtlSeconds;
     private readonly string _defaultVersion;
 
@@ -723,7 +726,7 @@ public sealed partial class BibleReferenceParser
             return rawTranscript.Contains("Jó", StringComparison.OrdinalIgnoreCase)
                 || prepared[match.Index..].Contains("capitulo", StringComparison.Ordinal)
                 || prepared[match.Index..].Contains("versiculo", StringComparison.Ordinal)
-                || Regex.IsMatch(rawTranscript, @"\bj[oó]\s+\d", RegexOptions.IgnoreCase);
+                || JobDigitRegex().IsMatch(rawTranscript);
         }
 
         // Abreviações de 2 letras (ex.: "Rm 8:28", "Sl 23", "Is 55") exigem dígito no texto original

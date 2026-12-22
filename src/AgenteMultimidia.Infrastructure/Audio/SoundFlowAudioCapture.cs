@@ -32,6 +32,7 @@ public sealed class SoundFlowAudioCapture : IAudioSource
     private float _currentRms;
     private float _maxObservedRms;
     private long _callbackCount;
+    private volatile bool _hasStreamConsumer;
     private bool _disposed;
 
     public SoundFlowAudioCapture(
@@ -152,9 +153,17 @@ public sealed class SoundFlowAudioCapture : IAudioSource
     public async IAsyncEnumerable<ReadOnlyMemory<byte>> ReadChunksAsync(
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        await foreach (ReadOnlyMemory<byte> chunk in _pcmChannel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        _hasStreamConsumer = true;
+        try
         {
-            yield return chunk;
+            await foreach (ReadOnlyMemory<byte> chunk in _pcmChannel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                yield return chunk;
+            }
+        }
+        finally
+        {
+            _hasStreamConsumer = false;
         }
     }
 
@@ -205,8 +214,9 @@ public sealed class SoundFlowAudioCapture : IAudioSource
             }
         }
 
-        // Converte para PCM16 apenas se houver consumidor no canal assíncrono
-        if (_pcmChannel.Reader.Count < 16)
+        // Zero alocação na thread de áudio em tempo real quando não há consumidor de stream PCM16 ativo
+        // (ex.: fluxo padrão do Whisper.net que lê diretamente do ring buffer float[] via CopyLatestWindow).
+        if (_hasStreamConsumer && _pcmChannel.Reader.Count < 16)
         {
             byte[] pcm16 = new byte[samples.Length * 2];
             for (int i = 0; i < samples.Length; i++)

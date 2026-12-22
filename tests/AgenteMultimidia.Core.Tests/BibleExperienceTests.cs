@@ -755,4 +755,42 @@ public sealed class BibleExperienceTests
         Assert.Equal(BiblePreviewSlotStatus.Unavailable, withoutConsult.Current.Status);
         Assert.Null(withoutConsult.Consultation);
     }
+
+    [Fact]
+    public async Task Runner_NextVerseUsesConsultationChapterCountFallback_ForRomans2_28_AndStopsAtRealChapterEnd()
+    {
+        RecordingHandler handler = new();
+        using HttpClient http = new(handler);
+        HolyricsClient client = new(http, "http://127.0.0.1:8091", "tok", shadowMode: false);
+
+        // Sem catálogo JSON exato para ARA, mas com a base embutida de consulta (Bíblia Livre)
+        LocalJsonBibleTextProvider emptyExactProvider = new([Path.Combine(Path.GetTempPath(), $"no-bibles-{Guid.NewGuid():N}")]);
+        LocalConsultationBibleProvider consultationProvider = new();
+        LiveProjectionRunner runner = new(
+            client,
+            bibleTextProvider: emptyExactProvider,
+            bibleReadingFallbackProvider: consultationProvider);
+
+        // Abre Romanos 2:28 em ARA (Romanos 2 possui 29 versículos)
+        BibleProjectionResult open = await runner.OnBibleTranscriptAsync("Romanos 2:28", 1.0, "ARA", autoProject: true);
+        Assert.Equal(BibleProjectionStatus.ProjectedLive, open.Status);
+        Assert.Equal("Romanos 2:28", runner.CurrentBibleReference?.Formatted);
+        Assert.Equal("ARA", runner.CurrentBibleReference?.Version);
+
+        // "próximo versículo" avança para Romanos 2:29 mantendo versão ARA!
+        BibleProjectionResult next = await runner.OnBibleVoiceCommandAsync("próximo versículo", 5.0, "ARA");
+        Assert.Equal(BibleProjectionStatus.ProjectedLive, next.Status);
+        Assert.Equal("Romanos 2:29", runner.CurrentBibleReference?.Formatted);
+        Assert.Equal("ARA", runner.CurrentBibleReference?.Version);
+
+        // Novo "próximo versículo" no último versículo real (2:29) trava em BoundaryReached sem inventar 2:30!
+        BibleProjectionResult atEnd = await runner.OnBibleVoiceCommandAsync("próximo versículo", 9.0, "ARA");
+        Assert.Equal(BibleProjectionStatus.BoundaryReached, atEnd.Status);
+        Assert.Equal("Romanos 2:29", runner.CurrentBibleReference?.Formatted);
+
+        // "volta para o versículo anterior" recua para Romanos 2:28 normalmente
+        BibleProjectionResult back = await runner.OnBibleVoiceCommandAsync("volta para o versículo anterior", 13.0, "ARA");
+        Assert.Equal(BibleProjectionStatus.ProjectedLive, back.Status);
+        Assert.Equal("Romanos 2:28", runner.CurrentBibleReference?.Formatted);
+    }
 }

@@ -103,53 +103,69 @@ public static partial class TextNormalizer
             return 0.0;
         }
 
-        double[,] scoreDp = new double[n + 1, m + 1];
-        int[,] matchCountDp = new int[n + 1, m + 1];
-        int[,] contentMatchDp = new int[n + 1, m + 1];
+        int stride = m + 1;
+        Span<double> prevScore = stride <= 65 ? stackalloc double[stride] : new double[stride];
+        Span<double> currScore = stride <= 65 ? stackalloc double[stride] : new double[stride];
+        Span<int> prevMatch = stride <= 65 ? stackalloc int[stride] : new int[stride];
+        Span<int> currMatch = stride <= 65 ? stackalloc int[stride] : new int[stride];
+        Span<int> prevContent = stride <= 65 ? stackalloc int[stride] : new int[stride];
+        Span<int> currContent = stride <= 65 ? stackalloc int[stride] : new int[stride];
+
+        prevScore.Clear();
+        prevMatch.Clear();
+        prevContent.Clear();
 
         for (int i = 1; i <= n; i++)
         {
+            currScore[0] = 0.0;
+            currMatch[0] = 0;
+            currContent[0] = 0;
+
             for (int j = 1; j <= m; j++)
             {
-                double bestScore = scoreDp[i - 1, j];
-                int bestMatches = matchCountDp[i - 1, j];
-                int bestContent = contentMatchDp[i - 1, j];
+                double bestScore = prevScore[j];
+                int bestMatches = prevMatch[j];
+                int bestContent = prevContent[j];
 
-                if (scoreDp[i, j - 1] > bestScore)
+                if (currScore[j - 1] > bestScore)
                 {
-                    bestScore = scoreDp[i, j - 1];
-                    bestMatches = matchCountDp[i, j - 1];
-                    bestContent = contentMatchDp[i, j - 1];
+                    bestScore = currScore[j - 1];
+                    bestMatches = currMatch[j - 1];
+                    bestContent = currContent[j - 1];
                 }
 
                 double tokSim = TokenFuzzySimilarity(queryTokens[i - 1], targetTokens[j - 1]);
                 if (tokSim > 0.0)
                 {
-                    double diagScore = scoreDp[i - 1, j - 1] + tokSim;
+                    double diagScore = prevScore[j - 1] + tokSim;
                     if (diagScore > bestScore)
                     {
                         bestScore = diagScore;
-                        bestMatches = matchCountDp[i - 1, j - 1] + 1;
-                        bestContent = contentMatchDp[i - 1, j - 1]
+                        bestMatches = prevMatch[j - 1] + 1;
+                        bestContent = prevContent[j - 1]
                             + (Math.Max(queryTokens[i - 1].Length, targetTokens[j - 1].Length) >= 4 ? 1 : 0);
                     }
                 }
 
-                scoreDp[i, j] = bestScore;
-                matchCountDp[i, j] = bestMatches;
-                contentMatchDp[i, j] = bestContent;
+                currScore[j] = bestScore;
+                currMatch[j] = bestMatches;
+                currContent[j] = bestContent;
             }
+
+            currScore.CopyTo(prevScore);
+            currMatch.CopyTo(prevMatch);
+            currContent.CopyTo(prevContent);
         }
 
-        int matched = matchCountDp[n, m];
-        int contentMatched = contentMatchDp[n, m];
+        int matched = prevMatch[m];
+        int contentMatched = prevContent[m];
         if (matched < 2 || contentMatched < 1)
         {
             return 0.0;
         }
 
         int denom = Math.Max(n, m);
-        return Math.Clamp(scoreDp[n, m] / denom, 0.0, 1.0);
+        return Math.Clamp(prevScore[m] / denom, 0.0, 1.0);
     }
 
     /// <summary>
@@ -255,8 +271,9 @@ public static partial class TextNormalizer
     {
         int n = s.Length;
         int m = t.Length;
-        int[] prev = new int[m + 1];
-        int[] curr = new int[m + 1];
+        int stride = m + 1;
+        Span<int> prev = stride <= 256 ? stackalloc int[stride] : new int[stride];
+        Span<int> curr = stride <= 256 ? stackalloc int[stride] : new int[stride];
 
         for (int j = 0; j <= m; j++)
         {
@@ -274,7 +291,7 @@ public static partial class TextNormalizer
                     prev[j - 1] + cost);
             }
 
-            (prev, curr) = (curr, prev);
+            curr.CopyTo(prev);
         }
 
         return prev[m];

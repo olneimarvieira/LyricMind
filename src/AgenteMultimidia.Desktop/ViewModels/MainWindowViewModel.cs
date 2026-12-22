@@ -8,7 +8,6 @@ using AgenteMultimidia.Core.Bible;
 using AgenteMultimidia.Core.Discovery;
 using AgenteMultimidia.Core.Models;
 using AgenteMultimidia.Core.Orchestration;
-using AgenteMultimidia.Infrastructure.Audio;
 using AgenteMultimidia.Infrastructure.Bible;
 using AgenteMultimidia.Infrastructure.Persistence;
 using AgenteMultimidia.Infrastructure.Projection;
@@ -61,6 +60,106 @@ public sealed class RelayCommand : ICommand
     public bool CanExecute(object? parameter) => _canExecute?.Invoke(parameter) ?? true;
     public void Execute(object? parameter) => _execute(parameter);
     public void NotifyCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
+}
+
+public sealed class AsyncRelayCommand : ICommand
+{
+    private readonly Func<object?, Task> _executeAsync;
+    private readonly Func<object?, bool>? _canExecute;
+    private readonly Action<Exception>? _onError;
+    private readonly bool _allowConcurrentExecutions;
+    private int _isExecuting;
+
+    public AsyncRelayCommand(
+        Func<Task> executeAsync,
+        Func<bool>? canExecute = null,
+        bool allowConcurrentExecutions = false,
+        Action<Exception>? onError = null)
+        : this(
+            _ => executeAsync(),
+            canExecute is null ? null : _ => canExecute(),
+            allowConcurrentExecutions,
+            onError)
+    {
+    }
+
+    public AsyncRelayCommand(
+        Func<object?, Task> executeAsync,
+        Func<object?, bool>? canExecute = null,
+        bool allowConcurrentExecutions = false,
+        Action<Exception>? onError = null)
+    {
+        ArgumentNullException.ThrowIfNull(executeAsync);
+        _executeAsync = executeAsync;
+        _canExecute = canExecute;
+        _allowConcurrentExecutions = allowConcurrentExecutions;
+        _onError = onError;
+    }
+
+    public event EventHandler? CanExecuteChanged;
+
+    public bool IsExecuting => Volatile.Read(ref _isExecuting) == 1;
+
+    public bool CanExecute(object? parameter) =>
+        (_allowConcurrentExecutions || !IsExecuting) && (_canExecute?.Invoke(parameter) ?? true);
+
+    public async void Execute(object? parameter) => await ExecuteAsync(parameter);
+
+    public async Task ExecuteAsync(object? parameter = null)
+    {
+        if (_canExecute is not null && !_canExecute(parameter))
+        {
+            return;
+        }
+
+        if (!_allowConcurrentExecutions)
+        {
+            if (Interlocked.CompareExchange(ref _isExecuting, 1, 0) != 0)
+            {
+                return;
+            }
+
+            NotifyCanExecuteChanged();
+        }
+
+        try
+        {
+            await _executeAsync(parameter);
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelamento esperado de operação assíncrona.
+        }
+        catch (Exception ex)
+        {
+            _onError?.Invoke(ex);
+        }
+        finally
+        {
+            if (!_allowConcurrentExecutions)
+            {
+                Interlocked.Exchange(ref _isExecuting, 0);
+                NotifyCanExecuteChanged();
+            }
+        }
+    }
+
+    public void NotifyCanExecuteChanged()
+    {
+        if (CanExecuteChanged is not { } handler)
+        {
+            return;
+        }
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            handler.Invoke(this, EventArgs.Empty);
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(() => handler.Invoke(this, EventArgs.Empty));
+        }
+    }
 }
 
 public sealed class SlideItemViewModel : ObservableObject
@@ -116,15 +215,15 @@ public sealed class AuditTimelineItemViewModel : ObservableObject
     public AuditTimelineItemViewModel(
         AuditLogEntry entry,
         AuditVerdict initialVerdict,
-        Action<AuditTimelineItemViewModel, AuditVerdict> onEvaluate)
+        Func<AuditTimelineItemViewModel, AuditVerdict, Task> onEvaluateAsync)
     {
         Entry = entry;
         _verdict = initialVerdict;
 
-        MarkCorrectCommand = new RelayCommand(() => onEvaluate(this, AuditVerdict.Correct));
-        MarkIncorrectCommand = new RelayCommand(() => onEvaluate(this, AuditVerdict.Incorrect));
-        MarkMissedCommand = new RelayCommand(() => onEvaluate(this, AuditVerdict.Missed));
-        ClearVerdictCommand = new RelayCommand(() => onEvaluate(this, AuditVerdict.Unreviewed));
+        MarkCorrectCommand = new AsyncRelayCommand(() => onEvaluateAsync(this, AuditVerdict.Correct));
+        MarkIncorrectCommand = new AsyncRelayCommand(() => onEvaluateAsync(this, AuditVerdict.Incorrect));
+        MarkMissedCommand = new AsyncRelayCommand(() => onEvaluateAsync(this, AuditVerdict.Missed));
+        ClearVerdictCommand = new AsyncRelayCommand(() => onEvaluateAsync(this, AuditVerdict.Unreviewed));
     }
 
     public AuditLogEntry Entry { get; }
@@ -255,7 +354,7 @@ public sealed record WavFileOption(string FullPath, string DisplayName)
     public override string ToString() => DisplayName;
 }
 
-public sealed class MainWindowViewModel : ObservableObject
+public sealed partial class MainWindowViewModel : ObservableObject
 {
     private const string SundaySongTitle = "Cântico de Demonstração";
     private const string SundayLyrics = """
@@ -309,7 +408,6 @@ public sealed class MainWindowViewModel : ObservableObject
     private CancellationTokenSource? _simCts;
     private CancellationTokenSource? _audioCts;
     private CancellationTokenSource? _holyricsPollCts;
-    private string? _lastSyncedHolyricsSongId;
     private bool _isHolyricsConnected;
     private bool _isDemoSongLoaded;
     private bool _isSimulationActive;
@@ -392,11 +490,14 @@ public sealed class MainWindowViewModel : ObservableObject
         _auditRecorder = new EventAuditRecorder(_auditStore);
         _activeEventName = _auditRecorder.ActiveEventName;
 
+        // Pré-aquece em background o catálogo GZip da Bíblia Livre para eliminar latência no 1º versículo do culto.
+        _bibleConsultationProvider.WarmupInBackground();
+
         _holyrics = new HolyricsClient(_httpClient, _holyricsUrl, _holyricsToken, shadowMode: true);
         _biblePreviewService = new BiblePreviewService(_bibleTextProvider, _bibleConsultationProvider);
-        // `_bibleConsultationProvider` é passado ao `_runner` APENAS como fallback opcional para
-        // rastrear o fim/início da leitura falada (Auto-avanço F9) quando não há JSON local exato da versão —
-        // nunca substitui a versão projetada nem contorna o bloqueio estrito de limite de capítulo na navegação manual/voz.
+        // `_bibleConsultationProvider` é passado ao `_runner` como fallback opcional para:
+        // (1) rastrear leitura falada (Auto-avanço F9) e (2) fornecer a contagem estrutural de versículos do capítulo
+        // quando não há JSON local exato da versão — preservando sempre a versão projetada enviada ao Holyrics.
         _runner = new LiveProjectionRunner(
             _holyrics,
             options: new AgenteMultimidia.Core.Alignment.SlideTrackerOptions
@@ -427,34 +528,24 @@ public sealed class MainWindowViewModel : ObservableObject
         });
         ToggleShadowCommand = new RelayCommand(() => ShadowMode = !ShadowMode);
         TogglePauseCommand = new RelayCommand(TogglePause);
-        ToggleHideTextCommand = new RelayCommand(() => _ = ToggleHideTextAsync());
-        PrevSlideCommand = new RelayCommand(() => _ = GoToSlideManualAsync(_currentSlideIndex - 1));
-        NextSlideCommand = new RelayCommand(() => _ = GoToSlideManualAsync(_currentSlideIndex + 1));
+        ToggleHideTextCommand = new AsyncRelayCommand(ToggleHideTextAsync);
+        PrevSlideCommand = new AsyncRelayCommand(() => GoToSlideManualAsync(_currentSlideIndex - 1));
+        NextSlideCommand = new AsyncRelayCommand(() => GoToSlideManualAsync(_currentSlideIndex + 1));
         ChorusCommand = new RelayCommand(JumpToChorus);
-        SelectSlideCommand = new RelayCommand(p =>
-        {
-            if (p is SlideItemViewModel item)
-            {
-                _ = GoToSlideManualAsync(item.Slide.Index);
-            }
-        });
+        SelectSlideCommand = new AsyncRelayCommand(p =>
+            p is SlideItemViewModel item ? GoToSlideManualAsync(item.Slide.Index) : Task.CompletedTask);
 
-        ToggleMicCommand = new RelayCommand(() => _ = ToggleNativeSessionAsync("mic"));
-        ToggleRealServiceCommand = new RelayCommand(() => _ = ToggleNativeSessionAsync("file"));
+        ToggleMicCommand = new AsyncRelayCommand(() => ToggleNativeSessionAsync("mic"), allowConcurrentExecutions: true);
+        ToggleRealServiceCommand = new AsyncRelayCommand(() => ToggleNativeSessionAsync("file"), allowConcurrentExecutions: true);
         RefreshAudioDevicesCommand = new RelayCommand(RefreshAudioDevices);
         RefreshWavFilesCommand = new RelayCommand(RefreshWavFiles);
         LoadSelectedDemoSongCommand = new RelayCommand(LoadSelectedPreset);
         ClearDemoSongCommand = new RelayCommand(ClearLoadedSong);
-        SimulateCommand = new RelayCommand(() => _ = RunSimulationAsync());
-        SearchHolyricsSongsCommand = new RelayCommand(() => _ = SearchHolyricsSongsAsync());
-        SelectHolyricsSongCommand = new RelayCommand(p =>
-        {
-            if (p is HolyricsSongSummary song)
-            {
-                _ = OpenHolyricsSongAsync(song);
-            }
-        });
-        JumpManualBibleCommand = new RelayCommand(() => _ = JumpManualBibleAsync());
+        SimulateCommand = new AsyncRelayCommand(RunSimulationAsync, allowConcurrentExecutions: true);
+        SearchHolyricsSongsCommand = new AsyncRelayCommand(SearchHolyricsSongsAsync);
+        SelectHolyricsSongCommand = new AsyncRelayCommand(p =>
+            p is HolyricsSongSummary song ? OpenHolyricsSongAsync(song) : Task.CompletedTask);
+        JumpManualBibleCommand = new AsyncRelayCommand(JumpManualBibleAsync);
         AcceptVersionSuggestionCommand = new RelayCommand(AcceptVersionSuggestion);
         DismissVersionSuggestionCommand = new RelayCommand(DismissVersionSuggestion);
 
@@ -473,8 +564,8 @@ public sealed class MainWindowViewModel : ObservableObject
             DecisionReason = "Nova letra aplicada. Se o microfone estiver ativo, clique Parar e Escutar novamente para atualizar o prompt.";
         });
 
-        ParseBibleCommand = new RelayCommand(() => _ = ParseBibleInputAsync());
-        TestBibleCommand = new RelayCommand(() => _ = TestBibleInputAsync());
+        ParseBibleCommand = new AsyncRelayCommand(ParseBibleInputAsync);
+        TestBibleCommand = new AsyncRelayCommand(TestBibleInputAsync);
         SelectUsedVerseCommand = new RelayCommand(p =>
         {
             if (p is UsedBibleVerseItem item)
@@ -482,16 +573,16 @@ public sealed class MainWindowViewModel : ObservableObject
                 SelectUsedVerse(item);
             }
         });
-        ProjectBibleCommand = new RelayCommand(() => _ = ProjectLastBibleAsync());
-        PrevBibleVerseCommand = new RelayCommand(() => _ = StepBibleVerseAsync(-1));
-        NextBibleVerseCommand = new RelayCommand(() => _ = StepBibleVerseAsync(1));
-        TestHolyricsCommand = new RelayCommand(() => _ = TestHolyricsAsync());
-        SyncHolyricsCommand = new RelayCommand(() => _ = SyncFromHolyricsAsync(showFeedback: true));
-        SaveSettingsCommand = new RelayCommand(() => _ = SaveSettingsAsync());
+        ProjectBibleCommand = new AsyncRelayCommand(ProjectLastBibleAsync);
+        PrevBibleVerseCommand = new AsyncRelayCommand(() => StepBibleVerseAsync(-1));
+        NextBibleVerseCommand = new AsyncRelayCommand(() => StepBibleVerseAsync(1));
+        TestHolyricsCommand = new AsyncRelayCommand(TestHolyricsAsync);
+        SyncHolyricsCommand = new AsyncRelayCommand(() => SyncFromHolyricsAsync(showFeedback: true));
+        SaveSettingsCommand = new AsyncRelayCommand(SaveSettingsAsync);
         ToggleSystemThemeCommand = new RelayCommand(ToggleSystemTheme);
-        StartNewEventCommand = new RelayCommand(() => _ = StartNewEventAsync());
-        RefreshAuditReportCommand = new RelayCommand(() => _ = RefreshAuditEventsAsync());
-        DeleteSelectedEventCommand = new RelayCommand(() => _ = DeleteSelectedEventAsync());
+        StartNewEventCommand = new AsyncRelayCommand(StartNewEventAsync);
+        RefreshAuditReportCommand = new AsyncRelayCommand(RefreshAuditEventsAsync);
+        DeleteSelectedEventCommand = new AsyncRelayCommand(DeleteSelectedEventAsync);
 
         if (Application.Current is not null)
         {
@@ -855,29 +946,6 @@ public sealed class MainWindowViewModel : ObservableObject
     public string LyricsEditorText { get => _lyricsEditorText; set => SetField(ref _lyricsEditorText, value); }
     public string LyricsEditorTitle { get => _lyricsEditorTitle; set => SetField(ref _lyricsEditorTitle, value); }
 
-    private void LoadSelectedPreset()
-    {
-        _isDemoSongLoaded = true;
-        LoadLyrics(SundaySongTitle, SundayLyrics);
-        _runner.ResetSessionTiming();
-        _modeRouter.ResetSessionTiming();
-        _modeRouter.SetManualPhase(ServicePhase.Worship);
-        TestLabStatusMessage = $"Música demo carregada: {SongTitle} ({Slides.Count} slides) — sincronizada com sample.wav.";
-        RaiseTestMonitorPropertiesChanged();
-    }
-
-    private void ClearLoadedSong()
-    {
-        _isDemoSongLoaded = false;
-        Slides.Clear();
-        _activeRawLyrics = string.Empty;
-        _lastSyncedHolyricsSongId = null;
-        _modeRouter.ClearRetainedHolyricsSong();
-        SongTitle = _isHolyricsConnected ? "Nenhuma música aberta no Holyrics" : "Holyrics não conectado";
-        UpdateCurrentSlide(0);
-        TestLabStatusMessage = "Música demo limpa. Aba Louvor pronta para conexão com o Holyrics.";
-    }
-
     public string BibleInput { get => _bibleInput; set => SetField(ref _bibleInput, value); }
     public string ManualBibleBook { get => _manualBibleBook; set => SetField(ref _manualBibleBook, value ?? "João"); }
     public string ManualBibleChapter { get => _manualBibleChapter; set => SetField(ref _manualBibleChapter, value ?? string.Empty); }
@@ -946,6 +1014,7 @@ public sealed class MainWindowViewModel : ObservableObject
             }
         }
     }
+
     public string SelectedTheme
     {
         get => _themeController.SelectedTheme;
@@ -989,6 +1058,7 @@ public sealed class MainWindowViewModel : ObservableObject
     public string ThemeSwitchToolTip => IsSystemTheme
         ? $"Seguindo o sistema ({_themeController.EffectiveTheme}). Use o switch para fixar Claro ou Escuro."
         : $"Tema {_themeController.SelectedTheme} ativo. Alterne entre Claro e Escuro.";
+
     public string SelectedAudioSource
     {
         get => _selectedAudioSource;
@@ -1131,57 +1201,37 @@ public sealed class MainWindowViewModel : ObservableObject
         StopHolyricsPolling();
         _simCts?.Cancel();
         _simCts?.Dispose();
+        _holyricsSyncGate.Dispose();
         _biblePreviewService.Dispose();
         _ = _whisperSession.DisposeAsync();
         _httpClient.Dispose();
     }
 
-    private void RefreshAudioDevices()
+    private string SanitizeForUi(string? message) =>
+        HolyricsClient.SanitizeMessage(message ?? string.Empty, _holyricsToken);
+
+    private void LoadSelectedPreset()
     {
-        string previous = SelectedAudioSource;
-        AudioSources.Clear();
-        AudioSources.Add("Padrão do sistema");
-
-        IReadOnlyList<AudioInputDeviceInfo> devices = SoundFlowAudioCapture.ListInputDevices();
-        foreach (AudioInputDeviceInfo dev in devices)
-        {
-            AudioSources.Add(dev.DisplayName);
-        }
-
-        SelectedAudioSource = !string.IsNullOrWhiteSpace(previous) && AudioSources.Contains(previous)
-            ? previous
-            : AudioSources[0];
+        _isDemoSongLoaded = true;
+        ResetHolyricsSyncCache();
+        LoadLyrics(SundaySongTitle, SundayLyrics);
+        _runner.ResetSessionTiming();
+        _modeRouter.ResetSessionTiming();
+        _modeRouter.SetManualPhase(ServicePhase.Worship);
+        TestLabStatusMessage = $"Música demo carregada: {SongTitle} ({Slides.Count} slides) — sincronizada com sample.wav.";
+        RaiseTestMonitorPropertiesChanged();
     }
 
-    private void RefreshWavFiles()
+    private void ClearLoadedSong()
     {
-        string? previousPath = _selectedWavFile?.FullPath;
-        AvailableWavFiles.Clear();
-
-        IReadOnlyList<string> files = NativeWhisperSession.DiscoverLocalWavFiles();
-        foreach (string fullPath in files)
-        {
-            string name = Path.GetFileName(fullPath);
-            string sizeLabel = string.Empty;
-            try
-            {
-                double mb = new FileInfo(fullPath).Length / (1024.0 * 1024.0);
-                sizeLabel = mb >= 1.0 ? $" ({mb:0.0} MB)" : $" ({new FileInfo(fullPath).Length / 1024.0:0} KB)";
-            }
-            catch
-            {
-                // Ignora erro de tamanho.
-            }
-
-            AvailableWavFiles.Add(new WavFileOption(fullPath, $"{name}{sizeLabel}"));
-        }
-
-        SelectedWavFile = AvailableWavFiles.FirstOrDefault(w => string.Equals(w.FullPath, previousPath, StringComparison.OrdinalIgnoreCase))
-            ?? AvailableWavFiles.FirstOrDefault();
-
-        TestLabStatusMessage = AvailableWavFiles.Count > 0
-            ? $"{AvailableWavFiles.Count} arquivo(s) WAV pronto(s) em data/audio/."
-            : "Nenhum arquivo .wav encontrado em data/audio/. Adicione um WAV 16 kHz mono e clique em ↻.";
+        _isDemoSongLoaded = false;
+        Slides.Clear();
+        _activeRawLyrics = string.Empty;
+        ResetHolyricsSyncCache();
+        _modeRouter.ClearRetainedHolyricsSong();
+        SongTitle = _isHolyricsConnected ? "Nenhuma música aberta no Holyrics" : "Holyrics não conectado";
+        UpdateCurrentSlide(0);
+        TestLabStatusMessage = "Música demo limpa. Aba Louvor pronta para conexão com o Holyrics.";
     }
 
     private void LoadLyrics(string title, string rawLyrics)
@@ -1234,456 +1284,6 @@ public sealed class MainWindowViewModel : ObservableObject
         RaiseTestMonitorPropertiesChanged();
     }
 
-    private void SetBridgeMode(string mode)
-    {
-        _activeBridgeMode = mode;
-        RaisePropertyChanged(nameof(IsMicActive));
-        RaisePropertyChanged(nameof(IsRealServiceActive));
-        RaisePropertyChanged(nameof(MicButtonText));
-        RaisePropertyChanged(nameof(RealServiceButtonText));
-        RaisePropertyChanged(nameof(MicButtonBg));
-        RaisePropertyChanged(nameof(RealServiceButtonBg));
-        RaisePropertyChanged(nameof(MicButtonBorder));
-        RaisePropertyChanged(nameof(RealServiceButtonBorder));
-    }
-
-    private void StopAudioSession()
-    {
-        try
-        {
-            _audioCts?.Cancel();
-        }
-        catch
-        {
-            // Encerramento seguro.
-        }
-        finally
-        {
-            _audioCts?.Dispose();
-            _audioCts = null;
-            VuPercent = 0;
-            SetBridgeMode(string.Empty);
-        }
-    }
-
-    private async Task ToggleNativeSessionAsync(string mode)
-    {
-        bool wasSameMode = _activeBridgeMode == mode;
-        StopAudioSession();
-        _simCts?.Cancel();
-
-        if (wasSameMode)
-        {
-            EngineStatus = "Whisper.net (C#) · parado";
-            DecisionReason = "Captura encerrada.";
-            _ = _auditRecorder.RecordControlStateAsync(
-                $"SessionStop:{mode}",
-                ShadowMode,
-                _modeRouter.CurrentPhase.ToString(),
-                "Captura encerrada pelo operador");
-            return;
-        }
-
-        if (IsPaused)
-        {
-            TogglePause();
-        }
-
-        string? selectedWavPath = SelectedWavFile?.FullPath;
-        if (mode == "file")
-        {
-            // Testes offline no Laboratório sempre rodam em SHADOW MODE para nunca enviar slides
-            // de teste ao Holyrics ao vivo nem sofrer rollback HTTP quando o Holyrics está desconectado.
-            if (!ShadowMode)
-            {
-                ShadowMode = true;
-            }
-
-            string? resolvedWav = !string.IsNullOrWhiteSpace(selectedWavPath) && File.Exists(selectedWavPath)
-                ? selectedWavPath
-                : NativeWhisperSession.DiscoverLocalWavFiles().FirstOrDefault();
-
-            bool isDemoWav = resolvedWav is not null
-                && string.Equals(Path.GetFileName(resolvedWav), "sample.wav", StringComparison.OrdinalIgnoreCase);
-
-            if (isDemoWav || Slides.Count == 0)
-            {
-                LoadSelectedPreset();
-            }
-            else
-            {
-                _runner.Tracker?.SetCurrentIndex(0);
-                _runner.Tracker?.ResetWindow();
-                UpdateCurrentSlide(0);
-            }
-
-            _modeRouter.SetManualPhase(ServicePhase.Worship);
-            DetectedReferenceText = "Aguardando trecho bíblico...";
-            BibleContextText = "Memória: vazia";
-            RaiseTestMonitorPropertiesChanged();
-        }
-
-        _runner.ResetSessionTiming();
-        _modeRouter.ResetSessionTiming();
-        _auditRecorder.StartNewSession();
-        _ = _auditRecorder.RecordControlStateAsync(
-            $"SessionStart:{mode}",
-            ShadowMode,
-            _modeRouter.CurrentPhase.ToString(),
-            mode == "file" ? "Sessão Replay WAV iniciada" : "Sessão Microfone iniciada");
-
-        CancellationTokenSource cts = new();
-        _audioCts = cts;
-        CancellationToken ct = cts.Token;
-        SetBridgeMode(mode);
-
-        EngineStatus = "Iniciando Whisper.net nativo...";
-        DecisionLabel = "WAIT";
-        DecisionReason = "Preparando motor C# nativo (Metal/CPU)...";
-        TranscriptLine = "“Preparando áudio...”";
-        if (mode == "file")
-        {
-            TestLabStatusMessage = "Iniciando Replay WAV com Whisper.net...";
-        }
-
-        string? preferredDevice = !string.IsNullOrWhiteSpace(MicDeviceFilter)
-            ? MicDeviceFilter.Trim()
-            : SelectedAudioSource;
-        string wavPrompt = $"{_activeRawLyrics} {BiblePrompt}";
-
-        await Task.Run(async () =>
-        {
-            try
-            {
-                if (mode == "file")
-                {
-                    string? wavPath = !string.IsNullOrWhiteSpace(selectedWavPath) && File.Exists(selectedWavPath)
-                        ? selectedWavPath
-                        : NativeWhisperSession.DiscoverLocalWavFiles().FirstOrDefault();
-
-                    if (wavPath is null)
-                    {
-                        Dispatcher.UIThread.Post(() => HandleNativeEvent(
-                            new NativeWhisperEvent("error", "Nenhum arquivo .wav encontrado em data/audio/. Salve um WAV 16 kHz mono nessa pasta ou defina LYRICMIND_SAMPLE_WAV."),
-                            cts));
-                        return;
-                    }
-
-                    double startSec = double.TryParse(
-                        Environment.GetEnvironmentVariable("LYRICMIND_SAMPLE_START_SEC"),
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        out double parsedStart) ? parsedStart : 0.0;
-                    double durationSec = double.TryParse(
-                        Environment.GetEnvironmentVariable("LYRICMIND_SAMPLE_DURATION_SEC"),
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        out double parsedDur) ? parsedDur : 0.0;
-
-                    await _whisperSession.RunWavFileAsync(
-                        wavPath,
-                        startSeconds: startSec,
-                        durationSeconds: durationSec,
-                        promptText: wavPrompt,
-                        onEvent: ev => Dispatcher.UIThread.Post(() => _ = HandleNativeEventAsync(ev, cts)),
-                        cancellationToken: ct).ConfigureAwait(false);
-                }
-                else
-                {
-                    await _whisperSession.RunMicrophoneAsync(
-                        preferredDeviceName: preferredDevice,
-                        promptProvider: BuildAdaptivePrompt,
-                        onEvent: ev => Dispatcher.UIThread.Post(() => _ = HandleNativeEventAsync(ev, cts)),
-                        cancellationToken: ct).ConfigureAwait(false);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // Parado pelo usuário.
-            }
-            catch (Exception ex)
-            {
-                Dispatcher.UIThread.Post(() => HandleNativeEvent(
-                    new NativeWhisperEvent("error", $"Falha no áudio/Whisper.net: {ex.Message}"),
-                    cts));
-            }
-        }, CancellationToken.None).ConfigureAwait(false);
-
-        Dispatcher.UIThread.Post(() =>
-        {
-            if (ReferenceEquals(_audioCts, cts))
-            {
-                StopAudioSession();
-                if (!EngineStatus.StartsWith("Erro", StringComparison.Ordinal))
-                {
-                    EngineStatus = "Whisper.net (C#) · pronto";
-                }
-            }
-        });
-    }
-
-    private void HandleNativeEvent(NativeWhisperEvent ev, CancellationTokenSource sender) =>
-        _ = HandleNativeEventAsync(ev, sender);
-
-    private async Task HandleNativeEventAsync(NativeWhisperEvent ev, CancellationTokenSource sender)
-    {
-        if (!ReferenceEquals(_audioCts, sender))
-        {
-            return;
-        }
-
-        switch (ev.Type)
-        {
-            case "vu":
-                VuPercent = ev.VuPercent;
-                break;
-            case "status":
-                EngineStatus = ev.Message ?? "Ativo";
-                DecisionReason = ev.Message ?? DecisionReason;
-                if (ev.Message is not null && ev.Message.StartsWith("Escutando", StringComparison.OrdinalIgnoreCase))
-                {
-                    DecisionLabel = "OUVINDO";
-                    TranscriptLine = IsSermonTab
-                        ? "“Ouvindo — fale uma referência (ex.: Romanos 6:10)...”"
-                        : "“Ouvindo — cante ou fale um trecho do louvor...”";
-                }
-                break;
-            case "ready":
-                EngineStatus = $"Whisper.net pronto ({ev.LatencyMs:0} ms)";
-                DecisionLabel = "LIVE";
-                if (TranscriptLine == "“Preparando áudio...”")
-                {
-                    TranscriptLine = "“Motor pronto — iniciando captura de áudio...”";
-                }
-                break;
-            case "warning":
-                DecisionLabel = "AVISO";
-                DecisionReason = ev.Message ?? "Verifique o microfone.";
-                TranscriptLine = $"“{ev.Message}”";
-                break;
-            case "error":
-                EngineStatus = $"Erro: {ev.Message}";
-                DecisionLabel = "ERROR";
-                DecisionReason = ev.Message ?? "Erro no Whisper.net.";
-                TestLabStatusMessage = DecisionReason;
-                break;
-            case "done":
-                EngineStatus = "Reprodução concluída";
-                DecisionLabel = "DONE";
-                TestLabStatusMessage = "Replay WAV concluído.";
-                break;
-            case "silence":
-                if (_modeRouter.CurrentPhase == ServicePhase.Sermon && !IsPaused && _runner.AutoAdvanceBibleReading && _runner.CurrentBibleReference is not null)
-                {
-                    try
-                    {
-                        BibleProjectionResult silenceBibleRes = await _runner.OnBibleSilenceTickAsync(ev.TimestampSeconds, SelectedBibleVersion);
-                        if (silenceBibleRes.Status != BibleProjectionStatus.Ignored)
-                        {
-                            ApplyBibleResultToUi(silenceBibleRes, string.Empty);
-                            _ = _auditRecorder.RecordBibleResultAsync(
-                                null,
-                                silenceBibleRes,
-                                ev.TimestampSeconds,
-                                ShadowMode,
-                                AuditEventOrigin.Automatic);
-                        }
-                    }
-                    catch (HttpRequestException ex)
-                    {
-                        string safe = HolyricsClient.SanitizeMessage(ex.Message);
-                        BibleStatusMessage = $"Erro HTTP Holyrics (Palavra/F9): {safe}";
-                    }
-                }
-                else if ((IsWorshipTab || (IsSetupTab && IsSetupLabSection)) && !IsPaused)
-                {
-                    try
-                    {
-                        bool wasHidden = _runner.IsTextHidden;
-                        await _runner.OnSilenceTickAsync(ev.TimestampSeconds);
-                        if (_runner.IsTextHidden && !wasHidden)
-                        {
-                            IsTextHidden = true;
-                            DecisionLabel = "F9 OCULTO";
-                            ConfidencePercent = 0;
-                            DecisionReason = "Momento instrumental detectado — texto ocultado (F9) mantendo o slide.";
-                            _ = _auditRecorder.RecordF9Async(
-                                hidden: true,
-                                ShadowMode,
-                                AuditEventOrigin.Automatic,
-                                succeeded: true,
-                                sessionSeconds: ev.TimestampSeconds,
-                                detail: "Silêncio instrumental prolongado");
-                        }
-                    }
-                    catch (HttpRequestException ex)
-                    {
-                        string safe = HolyricsClient.SanitizeMessage(ex.Message);
-                        DecisionReason = $"Erro HTTP Holyrics (F9): {safe}";
-                        _ = _auditRecorder.RecordF9Async(
-                            hidden: true,
-                            ShadowMode,
-                            AuditEventOrigin.Automatic,
-                            succeeded: false,
-                            sessionSeconds: ev.TimestampSeconds,
-                            detail: safe);
-                    }
-                }
-
-                break;
-            case "chunk":
-                if (ev.LatencyMs > 0)
-                {
-                    LatencyText = $"{ev.LatencyMs:0} ms";
-                }
-
-                string display = !string.IsNullOrWhiteSpace(ev.FullText) ? ev.FullText : (ev.Text ?? string.Empty);
-                TranscriptLine = $"“{display}”";
-
-                if (string.IsNullOrWhiteSpace(ev.FullText) && string.IsNullOrWhiteSpace(ev.Text))
-                {
-                    break;
-                }
-
-                string correlationId = EventAuditRecorder.NewCorrelationId();
-                string phaseBefore = _modeRouter.CurrentPhase.ToString();
-                _ = _auditRecorder.RecordTranscriptChunkAsync(
-                    correlationId,
-                    phaseBefore,
-                    ev.Text,
-                    ev.FullText,
-                    ev.TimestampSeconds,
-                    ev.LatencyMs,
-                    ShadowMode);
-
-                try
-                {
-                    ServiceModeRouteResult route = await _modeRouter.ProcessTranscriptAsync(
-                        ev.FullText ?? string.Empty,
-                        ev.Text ?? string.Empty,
-                        ev.TimestampSeconds,
-                        SelectedBibleVersion);
-
-                    if (route.ModeChanged)
-                    {
-                        AuditActionOutcome modeOutcome = route.ReopenedSongInHolyrics
-                            || (route.TargetPhase == ServicePhase.Sermon && route.BibleResult?.Status == BibleProjectionStatus.ProjectedLive)
-                            ? AuditActionOutcome.SentUnconfirmed
-                            : ShadowMode
-                                ? AuditActionOutcome.SimulatedShadow
-                                : route.RequiresManualSongOpenInHolyrics
-                                    ? AuditActionOutcome.BlockedGuard
-                                    : AuditActionOutcome.Observed;
-
-                        _ = _auditRecorder.RecordModeSwitchAsync(
-                            correlationId,
-                            phaseBefore,
-                            route.TargetPhase.ToString(),
-                            AuditEventOrigin.Automatic,
-                            ShadowMode,
-                            modeOutcome,
-                            ev.TimestampSeconds,
-                            route.Note);
-
-                        if (IsWorshipTab || IsSermonTab)
-                        {
-                            int targetTab = route.TargetPhase == ServicePhase.Sermon ? 1 : 0;
-                            if (_selectedTabIndex != targetTab)
-                            {
-                                ApplyTabSelectionUiOnly(targetTab);
-                            }
-                        }
-                    }
-
-                    if (route.BibleResult is not null)
-                    {
-                        ApplyBibleResultToUi(route.BibleResult, ev.FullText ?? ev.Text ?? string.Empty);
-                        _ = _auditRecorder.RecordBibleResultAsync(
-                            correlationId,
-                            route.BibleResult,
-                            ev.TimestampSeconds,
-                            ShadowMode,
-                            AuditEventOrigin.Automatic);
-                    }
-                    else if (_modeRouter.CurrentPhase == ServicePhase.Sermon && _lastReference is BibleReference activeRef)
-                    {
-                        _ = CheckReadingBibleVersionAsync(activeRef, ev.FullText ?? ev.Text ?? string.Empty);
-                    }
-
-                    if (route.WorshipDecision is not null)
-                    {
-                        DecisionLabel = route.RequiresManualSongOpenInHolyrics
-                            ? "LOUVOR (LOCAL)"
-                            : route.WorshipDecision.Action.ToString().ToUpperInvariant();
-                        ConfidencePercent = Math.Round(route.WorshipDecision.Confidence * 100, 0);
-                        DecisionReason = route.Note ?? route.WorshipDecision.Reason;
-                        IsTextHidden = _runner.IsTextHidden;
-                        if (route.WorshipDecision.Action != AlignmentAction.Hold
-                            || route.ModeChanged
-                            || route.WorshipDecision.TargetIndex != _currentSlideIndex)
-                        {
-                            UpdateCurrentSlide(route.WorshipDecision.TargetIndex);
-                        }
-
-                        if (route.WorshipDecision.Action != AlignmentAction.Hold
-                            || route.ReopenedSongInHolyrics
-                            || route.ReopenSimulatedInShadow
-                            || route.RequiresManualSongOpenInHolyrics)
-                        {
-                            _ = _auditRecorder.RecordWorshipDecisionAsync(
-                                correlationId,
-                                route.WorshipDecision,
-                                SongTitle,
-                                ev.TimestampSeconds,
-                                ShadowMode,
-                                AuditEventOrigin.Automatic,
-                                route.RequiresManualSongOpenInHolyrics,
-                                route.ReopenedSongInHolyrics,
-                                route.ReopenSimulatedInShadow,
-                                route.Note);
-                        }
-                    }
-                    else if (!string.IsNullOrWhiteSpace(route.Note))
-                    {
-                        DecisionReason = route.Note;
-                        if (_modeRouter.CurrentPhase == ServicePhase.Sermon)
-                        {
-                            BibleStatusMessage = route.Note;
-                        }
-                    }
-                }
-                catch (HttpRequestException ex)
-                {
-                    string safe = HolyricsClient.SanitizeMessage(ex.Message);
-                    bool inSermon = _modeRouter.CurrentPhase == ServicePhase.Sermon;
-                    _ = _auditRecorder.RecordFailureAsync(
-                        correlationId,
-                        inSermon ? AuditEventKind.BibleReference : AuditEventKind.SlideTransition,
-                        AuditEventOrigin.Automatic,
-                        _modeRouter.CurrentPhase.ToString(),
-                        ShadowMode,
-                        inSermon ? "BibleSend" : "WorshipSend",
-                        safe,
-                        ev.TimestampSeconds);
-
-                    if (inSermon)
-                    {
-                        if (IsWorshipTab)
-                        {
-                            ApplyTabSelectionUiOnly(1);
-                        }
-
-                        BibleLog.Insert(0, $"Erro Holyrics (Palavra): {safe}");
-                    }
-                    else
-                    {
-                        DecisionLabel = "ERRO HTTP";
-                        DecisionReason = $"Erro HTTP Holyrics (slide mantido/revertido): {safe}";
-                    }
-                }
-
-                break;
-        }
-    }
-
     private void TogglePause()
     {
         if (IsPaused)
@@ -1730,7 +1330,7 @@ public sealed class MainWindowViewModel : ObservableObject
         }
         catch (HttpRequestException ex)
         {
-            string safe = HolyricsClient.SanitizeMessage(ex.Message);
+            string safe = SanitizeForUi(ex.Message);
             IsTextHidden = _runner.IsTextHidden;
             RaiseBibleStagedPropertiesChanged();
             DecisionLabel = "ERRO";
@@ -1766,7 +1366,7 @@ public sealed class MainWindowViewModel : ObservableObject
         }
         catch (HttpRequestException ex)
         {
-            string safe = HolyricsClient.SanitizeMessage(ex.Message);
+            string safe = SanitizeForUi(ex.Message);
             if (_runner.Tracker is not null)
             {
                 UpdateCurrentSlide(_runner.Tracker.CurrentIndex);
@@ -1785,406 +1385,6 @@ public sealed class MainWindowViewModel : ObservableObject
         if (chorus is not null)
         {
             _ = GoToSlideManualAsync(chorus.Slide.Index);
-        }
-    }
-
-    private async Task RunSimulationAsync()
-    {
-        StopAudioSession();
-        if (IsPaused)
-        {
-            TogglePause();
-        }
-
-        if (!ShadowMode)
-        {
-            ShadowMode = true;
-        }
-
-        _simCts?.Cancel();
-        _simCts = new CancellationTokenSource();
-        CancellationToken ct = _simCts.Token;
-
-        LoadSelectedPreset();
-        DetectedReferenceText = "Aguardando trecho bíblico...";
-        BibleContextText = "Memória: vazia";
-        _isSimulationActive = true;
-        TestLabStatusMessage = "Simulando Cântico de Demonstração (4 slides) + Palavra...";
-        (double Ts, string Text)[] steps =
-        [
-            (0.0, "ao romper da nova aurora ergue se a nossa voz em paz"),
-            (2.5, "cada passo em teu caminho forca e esperanca traz"),
-            (5.0, "mesmo quando o vento sopra firme esta o nosso altar"),
-            (7.5, "tua luz acende o dia e nos guia ao caminhar"),
-            (10.0, "igreja levanta as maos vamos adorar agora"),
-            (12.5, "toda honra e gratidao cantaremos sem cessar"),
-            (15.0, "tua graca nos sustenta e renova o nosso lar"),
-            (19.5, "vamos abrir em romanos capitulo oito versiculo vinte e oito")
-        ];
-
-        try
-        {
-            foreach ((double ts, string text) in steps)
-            {
-                ct.ThrowIfCancellationRequested();
-                TranscriptLine = $"“{text}”";
-                ServiceModeRouteResult route = await _modeRouter.ProcessTranscriptAsync(text, text, ts, SelectedBibleVersion, ct);
-                if (route.BibleResult is not null)
-                {
-                    ApplyBibleResultToUi(route.BibleResult, text);
-                    DecisionLabel = "PALAVRA";
-                    DecisionReason = route.Note ?? $"Referência detectada: {route.BibleResult.Reference?.Formatted}";
-                }
-                else if (route.WorshipDecision is not null)
-                {
-                    DecisionLabel = route.WorshipDecision.Action.ToString().ToUpperInvariant();
-                    ConfidencePercent = Math.Round(route.WorshipDecision.Confidence * 100, 0);
-                    DecisionReason = route.WorshipDecision.Reason;
-                    UpdateCurrentSlide(route.WorshipDecision.TargetIndex);
-                }
-
-                await Task.Delay(1400, ct);
-            }
-
-            TestLabStatusMessage = "Simulação concluída (Louvor + Palavra).";
-        }
-        catch (OperationCanceledException)
-        {
-            // Cancelado.
-        }
-        catch (HttpRequestException ex)
-        {
-            DecisionReason = $"Erro HTTP Holyrics: {ex.Message}";
-        }
-        finally
-        {
-            _isSimulationActive = false;
-        }
-    }
-
-    private string BuildAdaptivePrompt()
-    {
-        // Combina termos do modo ativo com termos-chave do modo secundário para o Whisper reconhecer
-        // tanto referências bíblicas quanto a letra carregada independentemente da aba selecionada.
-        return IsSermonTab
-            ? $"{BiblePrompt} {_activeRawLyrics}"
-            : $"{_activeRawLyrics} {BiblePrompt}";
-    }
-
-    private Task ParseBibleInputAsync()
-    {
-        if (string.IsNullOrWhiteSpace(BibleInput))
-        {
-            return Task.CompletedTask;
-        }
-
-        _bibleClock += 10.0;
-        return ProcessBibleTextAsync(BibleInput, _bibleClock, autoProject: false, fromTestLab: false);
-    }
-
-    private Task TestBibleInputAsync()
-    {
-        if (string.IsNullOrWhiteSpace(TestBibleInput))
-        {
-            return Task.CompletedTask;
-        }
-
-        _bibleClock += 10.0;
-        return ProcessBibleTextAsync(TestBibleInput, _bibleClock, autoProject: false, fromTestLab: true);
-    }
-
-    private void SelectUsedVerse(UsedBibleVerseItem item)
-    {
-        BibleReference target = item.Reference with { Version = SelectedBibleVersion };
-        _lastReference = target;
-        _runner.RecordManualBibleProjection(target);
-        UpdateBibleReferenceHeaders(target);
-        _ = RefreshBiblePreviewAsync(target);
-        BibleStatusMessage = $"Selecionado no preview: {target.Formatted} · {target.Version}. Clique em Projetar para enviar.";
-    }
-
-    private void AddUsedBibleVerse(BibleReference reference, string statusBadge, string badgeColor)
-    {
-        string display = $"{reference.Formatted} · {reference.Version}";
-        if (UsedBibleVerses.Count > 0
-            && string.Equals(UsedBibleVerses[0].DisplayTitle, display, StringComparison.Ordinal)
-            && string.Equals(UsedBibleVerses[0].StatusBadge, statusBadge, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        UsedBibleVerses.Insert(0, new UsedBibleVerseItem(
-            reference,
-            display,
-            DateTimeOffset.Now.ToString("HH:mm"),
-            statusBadge,
-            badgeColor));
-    }
-
-    private async Task ProcessBibleTextAsync(string text, double timestampSeconds, bool autoProject, bool fromTestLab = false)
-    {
-        try
-        {
-            BibleProjectionResult result = await _runner.OnBibleTranscriptAsync(
-                text,
-                timestampSeconds,
-                SelectedBibleVersion,
-                autoProject);
-
-            ApplyBibleResultToUi(result, text, fromTestLab);
-        }
-        catch (HttpRequestException ex)
-        {
-            string msg = $"Erro Holyrics (Palavra): {HolyricsClient.SanitizeMessage(ex.Message)}";
-            BibleLog.Insert(0, msg);
-            BibleStatusMessage = msg;
-            if (fromTestLab)
-            {
-                TestLabStatusMessage = msg;
-            }
-        }
-    }
-
-    private void ApplyBibleResultToUi(BibleProjectionResult result, string rawText, bool fromTestLab = false)
-    {
-        BibleContextText = result.ContextBook is not null
-            ? (result.ContextChapter is int ch
-                ? $"Memória ativa: {result.ContextBook} {ch}"
-                : $"Memória ativa: {result.ContextBook} (aguardando capítulo)")
-            : "Memória: vazia";
-
-        if (result.Status is BibleProjectionStatus.BoundaryReached or BibleProjectionStatus.ChapterLimitUnknown)
-        {
-            if (!string.IsNullOrWhiteSpace(result.Note))
-            {
-                BibleLog.Insert(0, result.Note);
-                BibleStatusMessage = result.Note;
-                if (fromTestLab)
-                {
-                    TestLabStatusMessage = result.Note;
-                }
-            }
-
-            return;
-        }
-
-        if (result.Reference is null)
-        {
-            if (result.ContextBook is not null && result.ContextChapter is null)
-            {
-                string msg = $"Livro em memória: {result.ContextBook} — aguardando capítulo/versículo.";
-                BibleLog.Insert(0, msg);
-                BibleStatusMessage = msg;
-                if (fromTestLab)
-                {
-                    TestLabStatusMessage = msg;
-                }
-            }
-            else
-            {
-                string msg = $"Nenhuma referência bíblica reconhecida em “{rawText}”.";
-                BibleLog.Insert(0, msg);
-                if (fromTestLab)
-                {
-                    TestLabStatusMessage = msg;
-                }
-            }
-
-            return;
-        }
-
-        _lastReference = result.Reference;
-        if (!string.IsNullOrWhiteSpace(result.Reference.Version)
-            && !string.Equals(result.Reference.Version, SelectedBibleVersion, StringComparison.OrdinalIgnoreCase)
-            && BibleVersions.Contains(result.Reference.Version))
-        {
-            SelectedBibleVersion = result.Reference.Version;
-        }
-
-        DismissVersionSuggestion();
-        ManualBibleBook = _lastReference.Book;
-        ManualBibleChapter = _lastReference.Chapter.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        ManualBibleVerse = _lastReference.VerseStart.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        UpdateBibleReferenceHeaders(_lastReference);
-        _ = RefreshBiblePreviewAsync(_lastReference);
-        IsTextHidden = _runner.IsTextHidden;
-        RaiseBibleStagedPropertiesChanged();
-
-        string implicitSuffix = _lastReference.IsImplicitVerseOne ? " (capítulo → v.1)" : string.Empty;
-        string navPrefix = result.NavigationCommand is not null ? $"[{result.NavigationCommand.MatchedPhrase}] " : string.Empty;
-
-        switch (result.Status)
-        {
-            case BibleProjectionStatus.ProjectedLive:
-                AddUsedBibleVerse(_lastReference, "NO AR", "#10B981");
-                BibleStatusMessage = result.ReadingAction is BibleReadingAction.AdvanceVisible or BibleReadingAction.AdvanceGraceVisible
-                    ? (result.Note ?? $"Avançado automaticamente na leitura: {DetectedReferenceText}")
-                    : $"{navPrefix}Projetado no Holyrics: {DetectedReferenceText}{implicitSuffix}";
-                BibleLog.Insert(0, BibleStatusMessage);
-                break;
-            case BibleProjectionStatus.SimulatedShadow:
-                AddUsedBibleVerse(_lastReference, "SHADOW", "#D97706");
-                BibleStatusMessage = result.ReadingAction is BibleReadingAction.AdvanceVisible or BibleReadingAction.AdvanceGraceVisible
-                    ? $"[SHADOW] {result.Note ?? $"Avançaria para {DetectedReferenceText}"}"
-                    : $"{navPrefix}[SHADOW] Projetaria: {DetectedReferenceText}{implicitSuffix}";
-                BibleLog.Insert(0, BibleStatusMessage);
-                break;
-            case BibleProjectionStatus.StagedHiddenNext:
-                AddUsedBibleVerse(_lastReference, "F9 BACKSTAGE", "#F59E0B");
-                BibleStatusMessage = ShadowMode
-                    ? $"[SHADOW · F9 OCULTO] {_lastReference.Formatted} preparado no backstage — aguardando leitura."
-                    : (result.Note ?? $"[F9 OCULTO] {_lastReference.Formatted} preparado no backstage — aguardando leitura.");
-                BibleLog.Insert(0, BibleStatusMessage);
-                break;
-            case BibleProjectionStatus.RevealedStaged:
-                AddUsedBibleVerse(_lastReference, ShadowMode ? "SHADOW" : "NO AR", ShadowMode ? "#D97706" : "#10B981");
-                BibleStatusMessage = ShadowMode
-                    ? $"[SHADOW · F9 VISÍVEL] Leitura confirmada: {_lastReference.Formatted} revelado."
-                    : (result.Note ?? $"[F9 VISÍVEL] Leitura confirmada: {_lastReference.Formatted} revelado na projeção.");
-                BibleLog.Insert(0, BibleStatusMessage);
-                break;
-            case BibleProjectionStatus.HiddenEndOfChapter:
-                BibleStatusMessage = ShadowMode
-                    ? $"[SHADOW · F9 OCULTO] Fim do capítulo ({_lastReference.Formatted}) — texto ocultado."
-                    : (result.Note ?? $"[F9 OCULTO] Fim do capítulo ({_lastReference.Formatted}) — texto ocultado.");
-                BibleLog.Insert(0, BibleStatusMessage);
-                break;
-            case BibleProjectionStatus.DetectedPaused:
-                AddUsedBibleVerse(_lastReference, "PAUSADO", "#EF4444");
-                BibleStatusMessage = $"{navPrefix}Detectado (IA pausada): {DetectedReferenceText}";
-                BibleLog.Insert(0, BibleStatusMessage);
-                break;
-            case BibleProjectionStatus.DuplicateSuppressed:
-                break;
-            default:
-                AddUsedBibleVerse(_lastReference, "Preview", "#64748B");
-                BibleStatusMessage = $"{navPrefix}Detectado: {DetectedReferenceText}{implicitSuffix}";
-                BibleLog.Insert(0, BibleStatusMessage);
-                break;
-        }
-
-        if (fromTestLab)
-        {
-            TestLabStatusMessage = BibleStatusMessage;
-        }
-    }
-
-    private void UpdateBibleReferenceHeaders(BibleReference reference)
-    {
-        string tag = reference.ResolvedFromContext ? " (via memória)" : string.Empty;
-        DetectedReferenceText = $"{reference.Formatted} · {reference.Version}{tag}";
-        NextBibleHint = $"Próximo versículo ({reference.Book} {reference.Chapter} · {reference.Version})";
-    }
-
-    private async Task RefreshBiblePreviewAsync(BibleReference reference)
-    {
-        CurrentVersePreviewText = $"Verificando preview fiel ({reference.Formatted} · {reference.Version})...";
-        NextVersePreviewText = "Verificando próximo versículo...";
-        HasConsultationPreview = false;
-
-        BiblePreviewSnapshot snapshot = await _biblePreviewService.LoadPreviewAsync(
-            reference,
-            includeConsultationText: UseConsultationBibleText);
-        if (snapshot.IsStale)
-        {
-            return;
-        }
-
-        Dispatcher.UIThread.Post(() =>
-        {
-            CurrentVersePreviewText = snapshot.Current.BodyText;
-            NextBibleHint = snapshot.Next.Header;
-            NextVersePreviewText = snapshot.Next.BodyText;
-            BiblePreviewSourceText = snapshot.Current.Status == BiblePreviewSlotStatus.Available
-                ? $"Preview fiel verificado ({reference.Version}): {snapshot.Current.SourceName}"
-                : $"Preview fiel da projeção ({reference.Version}): indisponível";
-
-            if (snapshot.Consultation is BibleConsultationSnapshot consult)
-            {
-                HasConsultationPreview = true;
-                ConsultationDisclaimerText = consult.Disclaimer;
-                ConsultationCurrentText = consult.CurrentText ?? string.Empty;
-                ConsultationNextHeader = consult.NextHeader ?? string.Empty;
-                ConsultationNextText = consult.NextText ?? string.Empty;
-                ConsultationAttributionText = consult.Attribution;
-            }
-            else
-            {
-                HasConsultationPreview = false;
-                ConsultationDisclaimerText = string.Empty;
-                ConsultationCurrentText = string.Empty;
-                ConsultationNextHeader = string.Empty;
-                ConsultationNextText = string.Empty;
-                ConsultationAttributionText = string.Empty;
-            }
-
-            RaiseTestMonitorPropertiesChanged();
-        });
-    }
-
-    private async Task StepBibleVerseAsync(int delta)
-    {
-        if (_lastReference is null)
-        {
-            return;
-        }
-
-        try
-        {
-            // Garante sincronia caso a referência tenha sido analisada antes de projetar
-            if (_runner.CurrentBibleReference is null)
-            {
-                _runner.RecordManualBibleProjection(_lastReference with { Version = SelectedBibleVersion });
-            }
-
-            BibleProjectionResult res = await _runner.StepBibleVerseAsync(delta, SelectedBibleVersion);
-            _ = _auditRecorder.RecordBibleResultAsync(null, res, null, ShadowMode, AuditEventOrigin.Manual);
-
-            if (res.Status is BibleProjectionStatus.BoundaryReached or BibleProjectionStatus.ChapterLimitUnknown)
-            {
-                if (!string.IsNullOrWhiteSpace(res.Note))
-                {
-                    BibleLog.Insert(0, res.Note);
-                    BibleStatusMessage = res.Note;
-                }
-
-                return;
-            }
-
-            if (res.Reference is not null)
-            {
-                _lastReference = res.Reference;
-                IsTextHidden = _runner.IsTextHidden;
-                RaiseBibleStagedPropertiesChanged();
-                UpdateBibleReferenceHeaders(res.Reference);
-                _ = RefreshBiblePreviewAsync(res.Reference);
-                if (!ShadowMode && res.Status == BibleProjectionStatus.ProjectedLive)
-                {
-                    _modeRouter.MarkManualBibleProjectedLive(res.Reference);
-                }
-
-                AddUsedBibleVerse(res.Reference, ShadowMode ? "SHADOW" : "NO AR", ShadowMode ? "#D97706" : "#10B981");
-                BibleStatusMessage = ShadowMode
-                    ? $"[SHADOW] Projetaria {res.Reference.Formatted} · {res.Reference.Version}"
-                    : $"Projetado no Holyrics: {res.Reference.Formatted} · {res.Reference.Version}";
-                BibleLog.Insert(0, BibleStatusMessage);
-            }
-        }
-        catch (HttpRequestException ex)
-        {
-            string safe = HolyricsClient.SanitizeMessage(ex.Message);
-            BibleStatusMessage = $"Erro Holyrics: {safe}";
-            BibleLog.Insert(0, BibleStatusMessage);
-            _ = _auditRecorder.RecordFailureAsync(
-                null,
-                AuditEventKind.BibleReference,
-                AuditEventOrigin.Manual,
-                "Sermon",
-                ShadowMode,
-                delta > 0 ? "ManualNextVerse" : "ManualPrevVerse",
-                safe,
-                bibleRef: _lastReference?.Formatted,
-                bibleVersion: SelectedBibleVersion);
         }
     }
 
@@ -2263,817 +1463,5 @@ public sealed class MainWindowViewModel : ObservableObject
             ThemePreferenceNames.System => ThemeVariant.Default,
             _ => ThemeVariant.Dark
         };
-    }
-
-    private async Task ProjectLastBibleAsync()
-    {
-        if (_lastReference is null)
-        {
-            return;
-        }
-
-        BibleReference target = _lastReference with { Version = SelectedBibleVersion };
-        _lastReference = target;
-        UpdateBibleReferenceHeaders(target);
-        _ = RefreshBiblePreviewAsync(target);
-
-        try
-        {
-            await _holyrics.ShowVerseAsync(target);
-            if (_runner.IsBibleStagedHidden)
-            {
-                await _runner.SetTextHiddenAsync(false);
-            }
-
-            _runner.RecordManualBibleProjection(target);
-            IsTextHidden = _runner.IsTextHidden;
-            RaiseBibleStagedPropertiesChanged();
-            if (!ShadowMode)
-            {
-                _modeRouter.MarkManualBibleProjectedLive(target);
-            }
-
-            AddUsedBibleVerse(target, ShadowMode ? "SHADOW" : "NO AR", ShadowMode ? "#D97706" : "#10B981");
-            BibleStatusMessage = ShadowMode
-                ? $"[SHADOW] Projetaria {target.Formatted} · {target.Version}"
-                : $"Projetado no Holyrics: {target.Formatted} · {target.Version}";
-            BibleLog.Insert(0, BibleStatusMessage);
-
-            _ = _auditRecorder.RecordBibleResultAsync(
-                null,
-                new BibleProjectionResult(
-                    ShadowMode ? BibleProjectionStatus.SimulatedShadow : BibleProjectionStatus.ProjectedLive,
-                    target,
-                    target.Book,
-                    target.Chapter,
-                    Note: "Projeção manual do versículo"),
-                null,
-                ShadowMode,
-                AuditEventOrigin.Manual);
-        }
-        catch (HttpRequestException ex)
-        {
-            string safe = HolyricsClient.SanitizeMessage(ex.Message);
-            BibleLog.Insert(0, $"Erro Holyrics: {safe}");
-            _ = _auditRecorder.RecordFailureAsync(
-                null,
-                AuditEventKind.BibleReference,
-                AuditEventOrigin.Manual,
-                "Sermon",
-                ShadowMode,
-                "ManualProjectVerse",
-                safe,
-                bibleRef: target.Formatted,
-                bibleVersion: target.Version);
-        }
-    }
-
-    private void SetHolyricsConnectedState(bool connected, string statusLabel)
-    {
-        _isHolyricsConnected = connected;
-        ConnectionStatus = statusLabel;
-        RaisePropertyChanged(nameof(IsHolyricsConnected));
-        RaisePropertyChanged(nameof(EmptyWorshipStateText));
-        if (!HasLoadedSong)
-        {
-            SongTitle = connected ? "Nenhuma música aberta no Holyrics" : "Holyrics não conectado";
-        }
-    }
-
-    private async Task TestHolyricsAsync()
-    {
-        ConnectionStatus = "Testando...";
-        SetupMessage = "Testando conexão com o Holyrics API Server...";
-        try
-        {
-            _holyrics.Configure(HolyricsUrl, HolyricsToken);
-            HolyricsConnectionResult result = await _holyrics.TestConnectionDetailedAsync();
-            SetHolyricsConnectedState(
-                result.Success,
-                result.Success
-                    ? "Conectado ✓"
-                    : result.StatusCode is int code ? $"Falha (HTTP {code})" : "Não conectado");
-
-            if (result.Success)
-            {
-                SetupMessage = $"{result.Summary} Sincronização automática ativada.";
-                StartHolyricsPolling();
-                await SyncFromHolyricsAsync(showFeedback: false);
-            }
-            else
-            {
-                SetupMessage = string.IsNullOrWhiteSpace(result.DiagnosticDetail)
-                    ? result.Summary
-                    : $"{result.Summary} {result.DiagnosticDetail}";
-            }
-        }
-        catch (Exception ex)
-        {
-            SetHolyricsConnectedState(false, "Não conectado");
-            SetupMessage = $"Erro inesperado ao testar conexão: {HolyricsClient.SanitizeMessage(ex.Message)}";
-        }
-    }
-
-    private void StartHolyricsPolling()
-    {
-        StopHolyricsPolling();
-        CancellationTokenSource cts = new();
-        _holyricsPollCts = cts;
-        _ = Task.Run(async () =>
-        {
-            while (!cts.Token.IsCancellationRequested)
-            {
-                try
-                {
-                    await Task.Delay(TimeSpan.FromMilliseconds(2500), cts.Token).ConfigureAwait(false);
-                    bool inOfflineLabTest = IsRealServiceActive || _isSimulationActive || (IsSetupTab && IsSetupLabSection && _isDemoSongLoaded);
-                    if (!inOfflineLabTest && !string.IsNullOrWhiteSpace(HolyricsUrl) && !string.IsNullOrWhiteSpace(HolyricsToken))
-                    {
-                        await SyncFromHolyricsAsync(showFeedback: false).ConfigureAwait(false);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch
-                {
-                    // Mantém o polling silencioso em caso de oscilação de rede.
-                }
-            }
-        }, CancellationToken.None);
-    }
-
-    private void StopHolyricsPolling()
-    {
-        try
-        {
-            _holyricsPollCts?.Cancel();
-        }
-        catch
-        {
-            // Ignora.
-        }
-        finally
-        {
-            _holyricsPollCts?.Dispose();
-            _holyricsPollCts = null;
-        }
-    }
-
-    private async Task SyncFromHolyricsAsync(bool showFeedback)
-    {
-        _holyrics.Configure(HolyricsUrl, HolyricsToken);
-        try
-        {
-            long pollEpoch = _modeRouter.CaptureRemoteSyncEpoch();
-            HolyricsPresentationInfo? info = await _holyrics.GetCurrentPresentationAsync(includeSlides: true).ConfigureAwait(false);
-            if (info is null)
-            {
-                Dispatcher.UIThread.Post(() =>
-                {
-                    SetHolyricsConnectedState(true, "Conectado ✓");
-                    if (showFeedback)
-                    {
-                        DecisionReason = "Holyrics conectado, mas nenhuma apresentação está aberta no momento.";
-                    }
-                });
-
-                return;
-            }
-
-            // Se o Holyrics estiver exibindo Bíblia, notifica o roteador com epoch (edge-triggered, não desfaz Louvor repetidamente)
-            if (string.Equals(info.Type, "BIBLE", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(info.Type, "VERSE", StringComparison.OrdinalIgnoreCase))
-            {
-                string bibleRemoteKey = $"{info.Id ?? string.Empty}|{info.Title ?? string.Empty}|{info.SlideIndex}";
-                Dispatcher.UIThread.Post(() =>
-                {
-                    SetHolyricsConnectedState(true, "Conectado ✓");
-                    bool switched = _modeRouter.NotifyRemotePresentation(info.Type, bibleRemoteKey, pollEpoch);
-                    if (switched)
-                    {
-                        _ = _auditRecorder.RecordModeSwitchAsync(
-                            null, "Worship", "Sermon", AuditEventOrigin.RemoteSync, ShadowMode, AuditActionOutcome.Confirmed,
-                            detail: $"Holyrics exibindo Bíblia ({info.Title ?? info.Type})");
-                        if (IsWorshipTab)
-                        {
-                            ApplyTabSelectionUiOnly(1);
-                        }
-                    }
-                    else if (showFeedback)
-                    {
-                        DecisionReason = $"Apresentação ativa no Holyrics é bíblica ({info.Title ?? info.Type}).";
-                    }
-                });
-                return;
-            }
-
-            Song? song = info.InlineSong;
-            if (song is null && !string.IsNullOrWhiteSpace(info.Id))
-            {
-                try
-                {
-                    song = await _holyrics.GetSongAsync(info.Id).ConfigureAwait(false);
-                }
-                catch (HttpRequestException ex) when (showFeedback)
-                {
-                    string safe = HolyricsClient.SanitizeMessage(ex.Message);
-                    Dispatcher.UIThread.Post(() =>
-                        DecisionReason = $"Apresentação ativa detectada, mas o fallback GetSong falhou ({safe}). Confira a permissão GetSong no token.");
-                    return;
-                }
-            }
-
-            if (song is null || song.Items.Count == 0)
-            {
-                if (showFeedback)
-                {
-                    Dispatcher.UIThread.Post(() =>
-                        DecisionReason = $"Apresentação ativa no Holyrics ({info.Title ?? info.Type ?? "sem letra"}) sem slides de texto disponíveis.");
-                }
-
-                return;
-            }
-
-            string slidesSignature = string.Join("\u001F", song.Items.Select(s => $"{s.Index}:{s.Section}:{s.Text}"));
-            string songFingerprint = $"{song.Id}|{song.Title}|{song.Items.Count}|{slidesSignature}";
-            bool isNewSong = !string.Equals(_lastSyncedHolyricsSongId, songFingerprint, StringComparison.Ordinal);
-            _lastSyncedHolyricsSongId = songFingerprint;
-
-            Dispatcher.UIThread.Post(() =>
-            {
-                SetHolyricsConnectedState(true, "Conectado ✓");
-                bool switched = _modeRouter.NotifyRemotePresentation(info.Type ?? "song", songFingerprint, pollEpoch);
-                if (switched)
-                {
-                    _ = _auditRecorder.RecordModeSwitchAsync(
-                        null, "Sermon", "Worship", AuditEventOrigin.RemoteSync, ShadowMode, AuditActionOutcome.Confirmed,
-                        detail: $"Holyrics exibindo música ({song.Title})");
-                    if (IsSermonTab)
-                    {
-                        ApplyTabSelectionUiOnly(0);
-                    }
-                }
-
-                int idx = info.SlideIndex is int si ? Math.Clamp(si, 0, song.Items.Count - 1) : 0;
-
-                if (isNewSong || showFeedback)
-                {
-                    _isDemoSongLoaded = false;
-                    _activeRawLyrics = string.Join("\n\n", song.Items.Where(s => !string.IsNullOrWhiteSpace(s.Text)).Select(s => s.Text));
-                    _runner.LoadSong(song, startIndex: idx);
-                    _modeRouter.RetainLoadedHolyricsSong(info.Id, song, info.HasSlideNumberGaps);
-                    AddSessionSong(new HolyricsSongSummary(info.Id ?? song.Id, song.Title, song.Artist));
-                    SongTitle = $"{song.Title} (Holyrics)";
-                    Slides.Clear();
-                    foreach (Slide s in song.Items)
-                    {
-                        Slides.Add(new SlideItemViewModel(s) { ShadowMode = ShadowMode });
-                    }
-
-                    UpdateCurrentSlide(idx);
-                    DecisionReason = $"Música sincronizada do Holyrics: {song.Title} ({song.Items.Count} slides · slide {idx + 1}).";
-                }
-                else if (info.SlideIndex is int remoteIdx && !IsMicActive && remoteIdx != _currentSlideIndex)
-                {
-                    int clamped = Math.Clamp(remoteIdx, 0, Slides.Count - 1);
-                    _runner.Tracker?.SetCurrentIndex(clamped);
-                    _runner.Tracker?.ResetWindow();
-                    UpdateCurrentSlide(clamped);
-                }
-            });
-        }
-        catch (Exception ex)
-        {
-            string safe = HolyricsClient.SanitizeMessage(ex.Message);
-            Dispatcher.UIThread.Post(() =>
-            {
-                SetHolyricsConnectedState(false, "Não conectado");
-                if (showFeedback)
-                {
-                    DecisionReason = $"Não foi possível sincronizar do Holyrics: {safe}";
-                }
-            });
-        }
-    }
-
-    private async Task LoadSettingsAsync()
-    {
-        _isLoadingSettings = true;
-        try
-        {
-            AppSettings settings = await _settingsStore.LoadAsync();
-            HolyricsUrl = settings.HolyricsBaseUrl;
-            HolyricsToken = settings.HolyricsToken;
-            SelectedBibleVersion = settings.DefaultBibleVersion;
-            if (!string.IsNullOrWhiteSpace(settings.AudioDeviceName) && AudioSources.Contains(settings.AudioDeviceName))
-            {
-                SelectedAudioSource = settings.AudioDeviceName;
-            }
-
-            ShadowMode = settings.StartInShadowMode;
-            _themeController.LoadFromSettings(settings.Theme, DetectSystemIsDark());
-            ApplyTheme(_themeController.SelectedTheme);
-            RaiseThemePropertiesChanged();
-
-            AuditLogRetentionDays = settings.AuditLogRetentionDays;
-            if (!string.IsNullOrWhiteSpace(settings.ActiveEventId) || !string.IsNullOrWhiteSpace(settings.ActiveEventName))
-            {
-                _auditRecorder.ConfigureEvent(settings.ActiveEventId, settings.ActiveEventName);
-            }
-
-            ActiveEventName = _auditRecorder.ActiveEventName;
-            RaisePropertyChanged(nameof(ActiveEventIdBadge));
-            EnableAuditLogging = settings.EnableAuditLogging;
-
-            _holyrics.Configure(HolyricsUrl, HolyricsToken);
-        }
-        finally
-        {
-            _isLoadingSettings = false;
-        }
-
-        try
-        {
-            int pruned = await _auditStore.PruneExpiredEventsAsync(AuditLogRetentionDays);
-            if (pruned > 0)
-            {
-                AuditReportStatusMessage = $"{pruned} evento(s) expirado(s) removido(s) pela retenção ({AuditLogRetentionDays} dias).";
-            }
-
-            await RefreshAuditEventsAsync();
-        }
-        catch (Exception ex)
-        {
-            AuditReportStatusMessage = $"Aviso ao carregar logs locais: {ex.Message}";
-        }
-
-        // Se já houver URL e token salvos, ativa sincronização automática somente leitura do Holyrics
-        if (!string.IsNullOrWhiteSpace(HolyricsUrl) && !string.IsNullOrWhiteSpace(HolyricsToken))
-        {
-            StartHolyricsPolling();
-            _ = SyncFromHolyricsAsync(showFeedback: false);
-        }
-    }
-
-    private async Task SaveSettingsAsync()
-    {
-        string normalizedUrl = HolyricsClient.NormalizeBaseUrl(HolyricsUrl);
-        string cleanToken = (HolyricsToken ?? string.Empty).Trim();
-        _auditRecorder.ConfigureEvent(_auditRecorder.ActiveEventId, ActiveEventName);
-        AppSettings settings = new()
-        {
-            HolyricsBaseUrl = string.IsNullOrWhiteSpace(normalizedUrl) ? (HolyricsUrl ?? string.Empty).Trim() : normalizedUrl,
-            HolyricsToken = cleanToken,
-            DefaultBibleVersion = SelectedBibleVersion,
-            AudioDeviceName = SelectedAudioSource,
-            StartInShadowMode = ShadowMode,
-            Theme = SelectedTheme,
-            EnableAuditLogging = EnableAuditLogging,
-            AuditLogRetentionDays = AuditLogRetentionDays,
-            ActiveEventId = _auditRecorder.ActiveEventId,
-            ActiveEventName = _auditRecorder.ActiveEventName
-        };
-        await _settingsStore.SaveAsync(settings);
-        HolyricsUrl = settings.HolyricsBaseUrl;
-        HolyricsToken = settings.HolyricsToken;
-        _holyrics.Configure(settings.HolyricsBaseUrl, settings.HolyricsToken);
-        SetupMessage = "Configurações salvas localmente ✓";
-        if (!string.IsNullOrWhiteSpace(settings.HolyricsBaseUrl) && !string.IsNullOrWhiteSpace(settings.HolyricsToken))
-        {
-            StartHolyricsPolling();
-            _ = SyncFromHolyricsAsync(showFeedback: false);
-        }
-    }
-
-    private async Task PersistAuditSettingsOnlyAsync()
-    {
-        try
-        {
-            AppSettings current = await _settingsStore.LoadAsync();
-            AppSettings updated = new()
-            {
-                HolyricsBaseUrl = current.HolyricsBaseUrl,
-                HolyricsToken = current.HolyricsToken,
-                DefaultBibleVersion = current.DefaultBibleVersion,
-                AudioDeviceName = current.AudioDeviceName,
-                StartInShadowMode = current.StartInShadowMode,
-                Theme = current.Theme,
-                EnableAuditLogging = EnableAuditLogging,
-                AuditLogRetentionDays = AuditLogRetentionDays,
-                ActiveEventId = _auditRecorder.ActiveEventId,
-                ActiveEventName = _auditRecorder.ActiveEventName
-            };
-            await _settingsStore.SaveAsync(updated);
-        }
-        catch
-        {
-            // Não interrompe a operação caso settings.json esteja indisponível.
-        }
-    }
-
-    private async Task StartNewEventAsync()
-    {
-        (string eventId, string eventName) = _auditRecorder.StartNewEvent(ActiveEventName);
-        _isLoadingSettings = true;
-        try
-        {
-            ActiveEventName = eventName;
-        }
-        finally
-        {
-            _isLoadingSettings = false;
-        }
-
-        RaisePropertyChanged(nameof(ActiveEventIdBadge));
-        await PersistAuditSettingsOnlyAsync();
-        AuditReportStatusMessage = EnableAuditLogging
-            ? $"Novo evento iniciado: “{eventName}” ({eventId})."
-            : $"Evento preparado: “{eventName}” ({eventId}). Ative o registro local para gravar.";
-        await RefreshAuditEventsAsync();
-    }
-
-    private async Task RefreshAuditEventsAsync()
-    {
-        try
-        {
-            string? previousId = _selectedReportEvent?.EventId;
-            IReadOnlyList<EventLogSummary> events = await _auditStore.ListEventsAsync();
-
-            SavedEvents.Clear();
-            foreach (EventLogSummary ev in events)
-            {
-                SavedEvents.Add(ev);
-            }
-
-            if (SavedEvents.Count == 0)
-            {
-                _selectedReportEvent = null;
-                RaisePropertyChanged(nameof(SelectedReportEvent));
-                AuditTimeline.Clear();
-                AuditReportHeadline = "Nenhum evento gravado localmente";
-                AuditAssertivenessSummary = "Sem registros locais para avaliar.";
-                AuditSimilaritySummary = "Similaridade média do algoritmo (não é taxa de acerto): —";
-                AuditOutcomesSummary = "SHADOW: 0 · Enviado s/ retorno: 0 · Confirmado: 0 · Bloqueado: 0 · Falha: 0";
-                if (_auditRecorder.WriteFailureCount > 0)
-                {
-                    AuditReportStatusMessage = $"Falhas ao gravar log: {_auditRecorder.WriteFailureCount} ({_auditRecorder.LastWriteError}).";
-                }
-                else
-                {
-                    AuditReportStatusMessage = EnableAuditLogging
-                        ? $"Registro ativo para “{ActiveEventName}”. Os eventos aparecerão aqui após o primeiro trecho/ação."
-                        : "Nenhum evento gravado ainda. Ative o registro local acima para gravar eventos deste culto.";
-                }
-
-                return;
-            }
-
-            EventLogSummary target = SavedEvents.FirstOrDefault(e => e.EventId == previousId)
-                ?? SavedEvents.FirstOrDefault(e => e.EventId == _auditRecorder.ActiveEventId)
-                ?? SavedEvents[0];
-
-            _selectedReportEvent = target;
-            RaisePropertyChanged(nameof(SelectedReportEvent));
-            await LoadSelectedAuditReportAsync();
-        }
-        catch (Exception ex)
-        {
-            AuditReportStatusMessage = $"Erro ao listar eventos locais: {ex.Message}";
-        }
-    }
-
-    private async Task LoadSelectedAuditReportAsync()
-    {
-        if (_selectedReportEvent is null)
-        {
-            return;
-        }
-
-        try
-        {
-            EventAuditReport report = await _auditStore.LoadReportAsync(_selectedReportEvent.EventId);
-            ApplyAuditReportToUi(report);
-        }
-        catch (Exception ex)
-        {
-            AuditReportStatusMessage = $"Erro ao carregar relatório: {ex.Message}";
-        }
-    }
-
-    private void ApplyAuditReportToUi(EventAuditReport report)
-    {
-        AuditTimeline.Clear();
-        for (int i = report.Entries.Count - 1; i >= 0; i--)
-        {
-            AuditLogEntry entry = report.Entries[i];
-            AuditVerdict verdict = report.Evaluations.TryGetValue(entry.EntryId, out AuditEntryEvaluation? eval)
-                ? eval.Verdict
-                : AuditVerdict.Unreviewed;
-
-            AuditTimeline.Add(new AuditTimelineItemViewModel(
-                entry,
-                verdict,
-                (item, newVerdict) => _ = EvaluateAuditEntryAsync(report.EventId, item, newVerdict)));
-        }
-
-        EventAuditMetrics m = report.Metrics;
-        AuditReportHeadline = $"{report.EventName} · {m.TotalEntries} registros ({m.TranscriptChunks} Whisper · {m.EvaluableActions} ações: {m.AutomaticActions} auto / {m.ManualActions} manual)";
-        AuditAssertivenessSummary = AuditReportCalculator.FormatAssertivenessSummary(m);
-        AuditSimilaritySummary = m.AverageAlgorithmSimilarity is double avg
-            ? $"Similaridade média do algoritmo (não é taxa de acerto): {avg * 100:0.0}%"
-            : "Similaridade média do algoritmo (não é taxa de acerto): —";
-        AuditOutcomesSummary = $"SHADOW: {m.ShadowActions} · Enviado s/ retorno: {m.LiveSentUnconfirmed} · Confirmado: {m.ConfirmedActions} · Bloqueado: {m.BlockedActions} · Falha: {m.FailedActions}";
-
-        List<string> notes = [];
-        if (m.SkippedCorruptedLines > 0)
-        {
-            notes.Add($"{m.SkippedCorruptedLines} linha(s) corrompida(s) ignorada(s)");
-        }
-
-        if (_auditRecorder.WriteFailureCount > 0)
-        {
-            notes.Add($"{_auditRecorder.WriteFailureCount} falha(s) de escrita ({_auditRecorder.LastWriteError})");
-        }
-
-        AuditReportStatusMessage = notes.Count > 0
-            ? string.Join(" · ", notes)
-            : "Linha do tempo mais recente no topo. Use os botões em cada item para julgar acertos, erros ou omissões.";
-    }
-
-    private async Task EvaluateAuditEntryAsync(string eventId, AuditTimelineItemViewModel item, AuditVerdict verdict)
-    {
-        try
-        {
-            AuditEntryEvaluation eval = new(item.EntryId, verdict, DateTimeOffset.UtcNow);
-            await _auditStore.SaveEvaluationAsync(eventId, eval);
-            item.Verdict = verdict;
-
-            EventAuditReport updated = await _auditStore.LoadReportAsync(eventId);
-            EventAuditMetrics m = updated.Metrics;
-            AuditAssertivenessSummary = AuditReportCalculator.FormatAssertivenessSummary(m);
-            AuditReportStatusMessage = $"Avaliação salva localmente ({item.VerdictLabel}).";
-        }
-        catch (Exception ex)
-        {
-            AuditReportStatusMessage = $"Erro ao salvar avaliação: {ex.Message}";
-        }
-    }
-
-    private async Task DeleteSelectedEventAsync()
-    {
-        if (_selectedReportEvent is null)
-        {
-            return;
-        }
-
-        try
-        {
-            string name = _selectedReportEvent.EventName;
-            await _auditStore.DeleteEventAsync(_selectedReportEvent.EventId);
-            AuditReportStatusMessage = $"Evento “{name}” removido do disco local.";
-            await RefreshAuditEventsAsync();
-        }
-        catch (Exception ex)
-        {
-            AuditReportStatusMessage = $"Erro ao apagar evento: {ex.Message}";
-        }
-    }
-
-    private void AddSessionSong(HolyricsSongSummary song)
-    {
-        if (string.IsNullOrWhiteSpace(song.Id) || string.IsNullOrWhiteSpace(song.Title))
-        {
-            return;
-        }
-
-        HolyricsSongSummary? existing = SessionSongs.FirstOrDefault(s => string.Equals(s.Id, song.Id, StringComparison.Ordinal));
-        if (existing is not null)
-        {
-            SessionSongs.Remove(existing);
-        }
-
-        SessionSongs.Insert(0, song);
-        while (SessionSongs.Count > 12)
-        {
-            SessionSongs.RemoveAt(SessionSongs.Count - 1);
-        }
-
-        RaisePropertyChanged(nameof(HasSessionSongs));
-    }
-
-    private async Task SearchHolyricsSongsAsync()
-    {
-        string query = WorshipSearchQuery.Trim();
-        HolyricsSearchResults.Clear();
-        RaisePropertyChanged(nameof(HasWorshipSearchResults));
-
-        if (string.IsNullOrWhiteSpace(query))
-        {
-            WorshipSearchStatus = string.Empty;
-            RaisePropertyChanged(nameof(HasWorshipSearchStatus));
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(HolyricsUrl) || string.IsNullOrWhiteSpace(HolyricsToken))
-        {
-            WorshipSearchStatus = "Conecte o Holyrics em Setup → Conexões & Áudio para pesquisar músicas.";
-            RaisePropertyChanged(nameof(HasWorshipSearchStatus));
-            return;
-        }
-
-        WorshipSearchStatus = $"Pesquisando “{query}” no Holyrics...";
-        RaisePropertyChanged(nameof(HasWorshipSearchStatus));
-
-        try
-        {
-            _holyrics.Configure(HolyricsUrl, HolyricsToken);
-            IReadOnlyList<HolyricsSongSummary> matches = await _holyrics.SearchSongsAsync(query, searchInLyrics: true);
-            foreach (HolyricsSongSummary item in matches)
-            {
-                HolyricsSearchResults.Add(item);
-            }
-
-            RaisePropertyChanged(nameof(HasWorshipSearchResults));
-            WorshipSearchStatus = matches.Count > 0
-                ? $"{matches.Count} música(s) encontrada(s) — clique para abrir."
-                : $"Nenhuma música encontrada para “{query}” no Holyrics.";
-            RaisePropertyChanged(nameof(HasWorshipSearchStatus));
-        }
-        catch (Exception ex)
-        {
-            WorshipSearchStatus = $"Falha ao buscar no Holyrics: {HolyricsClient.SanitizeMessage(ex.Message)}";
-            RaisePropertyChanged(nameof(HasWorshipSearchStatus));
-        }
-    }
-
-    private async Task OpenHolyricsSongAsync(HolyricsSongSummary summary)
-    {
-        try
-        {
-            _holyrics.Configure(HolyricsUrl, HolyricsToken);
-            Song? song = await _holyrics.GetSongAsync(summary.Id);
-            if (song is null || song.Items.Count == 0)
-            {
-                WorshipSearchStatus = $"Não foi possível carregar os slides de “{summary.Title}” (verifique permissão GetSong).";
-                RaisePropertyChanged(nameof(HasWorshipSearchStatus));
-                return;
-            }
-
-            _isDemoSongLoaded = false;
-            _activeRawLyrics = string.Join("\n\n", song.Items.Where(s => !string.IsNullOrWhiteSpace(s.Text)).Select(s => s.Text));
-            _runner.LoadSong(song, startIndex: 0);
-            _modeRouter.RetainLoadedHolyricsSong(summary.Id, song, false);
-            SongTitle = $"{song.Title} (Holyrics)";
-            Slides.Clear();
-            foreach (Slide s in song.Items)
-            {
-                Slides.Add(new SlideItemViewModel(s) { ShadowMode = ShadowMode });
-            }
-
-            UpdateCurrentSlide(0);
-            AddSessionSong(summary);
-            HolyricsSearchResults.Clear();
-            RaisePropertyChanged(nameof(HasWorshipSearchResults));
-
-            if (!ShadowMode)
-            {
-                await _holyrics.ShowSongAsync(summary.Id);
-                DecisionReason = $"Música aberta no Holyrics: {song.Title} ({song.Items.Count} slides).";
-            }
-            else
-            {
-                DecisionReason = $"[SHADOW] Música carregada localmente: {song.Title} ({song.Items.Count} slides).";
-            }
-
-            WorshipSearchStatus = string.Empty;
-            RaisePropertyChanged(nameof(HasWorshipSearchStatus));
-        }
-        catch (Exception ex)
-        {
-            WorshipSearchStatus = $"Erro ao abrir “{summary.Title}”: {HolyricsClient.SanitizeMessage(ex.Message)}";
-            RaisePropertyChanged(nameof(HasWorshipSearchStatus));
-        }
-    }
-
-    private async Task JumpManualBibleAsync()
-    {
-        if (string.IsNullOrWhiteSpace(ManualBibleBook)
-            || !int.TryParse(ManualBibleChapter.Trim(), out int chapter)
-            || !BibleCanon.IsValidChapter(ManualBibleBook, chapter))
-        {
-            BibleStatusMessage = $"Capítulo inválido para {ManualBibleBook}.";
-            return;
-        }
-
-        int verse = 1;
-        if (!string.IsNullOrWhiteSpace(ManualBibleVerse))
-        {
-            if (!int.TryParse(ManualBibleVerse.Trim(), out verse) || verse < 1 || verse > BibleCanon.MaxVerseInBible)
-            {
-                BibleStatusMessage = "Versículo inválido.";
-                return;
-            }
-        }
-
-        BibleReference target = new(ManualBibleBook, chapter, verse, null, SelectedBibleVersion);
-        _lastReference = target;
-        DismissVersionSuggestion();
-        UpdateBibleReferenceHeaders(target);
-        _ = RefreshBiblePreviewAsync(target);
-
-        try
-        {
-            await _holyrics.ShowVerseAsync(target);
-            if (_runner.IsBibleStagedHidden)
-            {
-                await _runner.SetTextHiddenAsync(false);
-            }
-
-            _runner.RecordManualBibleProjection(target);
-            IsTextHidden = _runner.IsTextHidden;
-            RaiseBibleStagedPropertiesChanged();
-            if (!ShadowMode)
-            {
-                _modeRouter.MarkManualBibleProjectedLive(target);
-            }
-
-            AddUsedBibleVerse(target, ShadowMode ? "SHADOW" : "NO AR", ShadowMode ? "#D97706" : "#10B981");
-            BibleStatusMessage = ShadowMode
-                ? $"[SHADOW] Selecionado manualmente: {target.Formatted} · {target.Version}"
-                : $"Projetado manualmente no Holyrics: {target.Formatted} · {target.Version}";
-            BibleLog.Insert(0, BibleStatusMessage);
-
-            _ = _auditRecorder.RecordBibleResultAsync(
-                null,
-                new BibleProjectionResult(
-                    ShadowMode ? BibleProjectionStatus.SimulatedShadow : BibleProjectionStatus.ProjectedLive,
-                    target,
-                    target.Book,
-                    target.Chapter,
-                    Note: "Busca manual estruturada (Livro/Cap/Vers)"),
-                null,
-                ShadowMode,
-                AuditEventOrigin.Manual);
-        }
-        catch (HttpRequestException ex)
-        {
-            string safe = HolyricsClient.SanitizeMessage(ex.Message);
-            BibleStatusMessage = $"Erro Holyrics: {safe}";
-            BibleLog.Insert(0, BibleStatusMessage);
-        }
-    }
-
-    private async Task CheckReadingBibleVersionAsync(BibleReference activeRef, string spokenText)
-    {
-        try
-        {
-            BibleVersionSuggestion? suggestion = await BibleVersionDetector.DetectBetterVersionAsync(
-                activeRef,
-                spokenText,
-                SelectedBibleVersion,
-                BibleVersions,
-                _bibleTextProvider);
-
-            if (suggestion is not null)
-            {
-                Dispatcher.UIThread.Post(() =>
-                {
-                    SuggestedBibleVersion = suggestion.SuggestedVersion;
-                    VersionSuggestionText = suggestion.Summary;
-                    RaisePropertyChanged(nameof(HasVersionSuggestion));
-                    RaisePropertyChanged(nameof(AcceptVersionButtonLabel));
-                });
-            }
-        }
-        catch
-        {
-            // Detecção auxiliar nunca interrompe a operação.
-        }
-    }
-
-    private void AcceptVersionSuggestion()
-    {
-        if (string.IsNullOrWhiteSpace(_suggestedBibleVersion))
-        {
-            return;
-        }
-
-        string next = _suggestedBibleVersion;
-        DismissVersionSuggestion();
-        if (BibleVersions.Contains(next))
-        {
-            SelectedBibleVersion = next;
-            BibleStatusMessage = $"Versão alterada para {next}.";
-        }
-    }
-
-    private void DismissVersionSuggestion()
-    {
-        SuggestedBibleVersion = null;
-        VersionSuggestionText = string.Empty;
-        RaisePropertyChanged(nameof(HasVersionSuggestion));
-        RaisePropertyChanged(nameof(AcceptVersionButtonLabel));
     }
 }

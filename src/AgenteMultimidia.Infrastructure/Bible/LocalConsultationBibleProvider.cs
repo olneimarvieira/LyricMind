@@ -38,6 +38,17 @@ public sealed class LocalConsultationBibleProvider : IBibleConsultationProvider
         }
     }
 
+    /// <summary>
+    /// Pré-aquece a descompactação do catálogo GZip em thread de background para eliminar qualquer latência na 1ª leitura bíblica.
+    /// </summary>
+    public void WarmupInBackground()
+    {
+        if (!_loadAttempted)
+        {
+            _ = Task.Run(EnsureLoaded);
+        }
+    }
+
     public Task<BibleConsultationResult> GetConsultationTextAsync(
         BibleReference reference,
         CancellationToken cancellationToken = default)

@@ -105,11 +105,11 @@ open dist/LyricMind.app
 | Tecla | Ação |
 | :---: | :--- |
 | `Espaço` | **Kill-Switch** — pausa ou retoma a automação da IA imediatamente |
-| `→` / `←` | Avança ou volta slide manualmente |
-| `F9` | Oculta ou reexibe o texto no Holyrics (mantendo o slide) |
-| `S` | Alterna entre `SHADOW MODE` e `AO VIVO` |
+| `→` / `←` | Avança ou volta **slide** (na aba Louvor) ou **versículo** (na aba Palavra) |
+| `F9` | Oculta ou reexibe o texto no Holyrics (mantendo o slide/versículo) |
+| `Cmd+Shift+S` / `Ctrl+Shift+S` | Alterna entre `SHADOW MODE` e `AO VIVO` (com trava contra toque acidental) |
 
-*(Atalhos são ignorados automaticamente enquanto você digita em campos de texto.)*
+*(Atalhos são ignorados automaticamente enquanto você digita em campos de texto, seletores ou campos numéricos.)*
 
 ---
 
@@ -124,9 +124,10 @@ open dist/LyricMind.app
 
 ## Segurança e Privacidade
 
-- **`SHADOW MODE` por padrão** e **Kill-Switch (`Espaço`)** imediato.
-- **Processamento 100% local:** nenhum áudio é gravado em disco nem enviado para nuvem/terceiros.
-- **Logs opt-in sanitizados:** tokens, `Bearer` e chaves são mascarados automaticamente antes de gravar qualquer NDJSON local.
+- **`SHADOW MODE` por padrão**, trava `Cmd/Ctrl+Shift+S` e **Kill-Switch (`Espaço`)** imediato.
+- **Proteção de rede local (LAN da Igreja):** conexões `http://` são permitidas apenas para endereços locais/privados da cabine (`localhost`, `192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`, VPN/Tailscale `100.64.x.x` e `.local`), bloqueando envio acidental do token em texto aberto para IPs públicos da internet.
+- **Processamento 100% local:** nenhum áudio é gravado em disco nem enviado para nuvem/terceiros; configurações e logs locais recebem permissões restritas (`0600`/`0700` em macOS/Linux) e escrita atômica.
+- **Logs opt-in sanitizados:** tokens, credenciais de URL, `Bearer` e chaves são mascarados automaticamente antes de exibir erros ou gravar qualquer NDJSON local.
 
 ---
 

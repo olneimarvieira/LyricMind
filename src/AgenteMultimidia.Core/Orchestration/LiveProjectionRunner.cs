@@ -675,27 +675,64 @@ public sealed class LiveProjectionRunner
         // (não garante erro nem confirma fim de capítulo), NUNCA usa MaxVerseInBible (176) como fallback
         // quando a contagem real do capítulo é desconhecida ou falhou — evita fabricar versículo inexistente.
         int currentAnchor = current.VerseEnd ?? current.VerseStart;
-        if (_bibleTextProvider is null)
+        if (_bibleTextProvider is null && (!AllowConsultationForBibleReading || _bibleReadingFallbackProvider is null))
         {
             return (null, BibleProjectionStatus.ChapterLimitUnknown,
                 $"Avanço bloqueado: limite de versículos de {current.Book} {current.Chapter} ({bibleVersion}) desconhecido sem fonte bíblica verificada. Informe o versículo explicitamente.");
         }
 
-        int? maxVerseInChapter;
-        try
+        int? maxVerseInChapter = null;
+        if (_bibleTextProvider is not null)
         {
-            maxVerseInChapter = await _bibleTextProvider
-                .GetChapterVerseCountAsync(current.Book, current.Chapter, bibleVersion, cancellationToken)
-                .ConfigureAwait(false);
+            try
+            {
+                maxVerseInChapter = await _bibleTextProvider
+                    .GetChapterVerseCountAsync(current.Book, current.Chapter, bibleVersion, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return (null, BibleProjectionStatus.ChapterLimitUnknown,
+                    $"Avanço bloqueado: falha ao consultar o limite de versículos de {current.Book} {current.Chapter} ({bibleVersion}): {ex.Message}");
+            }
         }
-        catch (OperationCanceledException)
+
+        // Quando não há catálogo JSON local da versão exata (ex.: ARA/NVI), usa a contagem de versículos
+        // da base embutida de consulta (Bíblia Livre) como limite estrutural seguro do capítulo,
+        // mantendo intacta a versão projetada (`bibleVersion`) enviada ao Holyrics.
+        if ((maxVerseInChapter is null || maxVerseInChapter < 1)
+            && AllowConsultationForBibleReading
+            && _bibleReadingFallbackProvider is not null)
         {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return (null, BibleProjectionStatus.ChapterLimitUnknown,
-                $"Avanço bloqueado: falha ao consultar o limite de versículos de {current.Book} {current.Chapter} ({bibleVersion}): {ex.Message}");
+            try
+            {
+                BibleConsultationResult consult = await _bibleReadingFallbackProvider
+                    .GetConsultationTextAsync(current, cancellationToken)
+                    .ConfigureAwait(false);
+                maxVerseInChapter = consult.ConsultationChapterVerseCount;
+
+                if (maxVerseInChapter is null or < 1)
+                {
+                    BibleConsultationResult firstVerse = await _bibleReadingFallbackProvider
+                        .GetConsultationTextAsync(
+                            new BibleReference(current.Book, current.Chapter, 1, null, bibleVersion),
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    maxVerseInChapter = firstVerse.ConsultationChapterVerseCount;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                maxVerseInChapter = null;
+            }
         }
 
         if (maxVerseInChapter is not int maxV || maxV < 1)

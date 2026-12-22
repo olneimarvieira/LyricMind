@@ -8,7 +8,6 @@ Obrigado pelo interesse em contribuir! O LyricMind está sendo estruturado para 
 
 - **.NET SDK 10.0** (ver [`global.json`](global.json)).
 - **macOS** (Apple Silicon ou x64) ou **Windows 10/11**.
-- *(Opcional)* **Python 3.9+** apenas para rodar os testes legados da Fase 0.
 
 ## Comandos Essenciais
 
@@ -23,12 +22,6 @@ dotnet run --project src/AgenteMultimidia.Desktop/AgenteMultimidia.Desktop.cspro
 
 # Rodar diagnóstico local de microfone + Whisper.net
 dotnet run --project src/AgenteMultimidia.Desktop/AgenteMultimidia.Desktop.csproj -- --diag
-```
-
-Para os testes legados em Python (enquanto permanecerem no repositório):
-
-```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
 ---
