@@ -20,7 +20,7 @@ O **LyricMind** escuta o áudio do culto em tempo real (microfone, interface USB
 
 ### Principais recursos implementados
 
-- **Operação limpa separada de testes:** as abas **Louvor** e **Palavra** são dedicadas exclusivamente à operação ao vivo ou em `SHADOW MODE`, enquanto ensaios, música demo, `Replay WAV` e parser ficam isolados em **Setup → Testes & Simulação** com monitor próprio em tempo real.
+- **Operação limpa e unificada (`Culto | Setup`):** a aba **Culto** unifica **Louvor** e **Palavra** em um único palco estável (alternando suavemente entre os modos na lateral esquerda sem pular de tela), enquanto ensaios, música demo e `Replay WAV` ficam isolados em **Setup → Testes & Simulação** com monitor próprio em tempo real.
 - **Controle global no topo:** botão único **`● Ativar Áudio`** (válido para todo o app), switch compacto **Claro/Escuro** (padrão seguindo o sistema operacional), status do **Holyrics**, **`SHADOW MODE`** e **Kill-Switch (`Espaço`)**.
 - **Louvor inteligente (similaridade fuzzy + retorno em 2 palavras + recuperação F9 + aprendizado SQLite):**
   - Sincronização automática em 2 níveis da música ativa no Holyrics (`GetCurrentPresentation`, a cada 2,5 s) + busca manual estilo Holyrics (`SearchLyrics` + `GetSong` + `ShowLyrics`) e **Repertório da Sessão**.
@@ -40,7 +40,7 @@ O **LyricMind** escuta o áudio do culto em tempo real (microfone, interface USB
 
 | Área | Status | Detalhes |
 | :--- | :---: | :--- |
-| **App Desktop (.NET 10 + Avalonia UI 12.2.2)** | ✅ Implementado | 3 abas principais (**Louvor**, **Palavra**, **Setup** com menu lateral em 3 seções), switch Claro/Escuro (padrão Sistema) e atalhos de cabine. |
+| **App Desktop (.NET 10 + Avalonia UI 12.2.2)** | ✅ Implementado | 2 abas principais (**Culto** com alternância fluida **Louvor ↔ Palavra** e **Setup** com menu lateral em 3 seções), switch Claro/Escuro (padrão Sistema) e atalhos de cabine. |
 | **Transcrição local offline (`Whisper.net 1.9.1`)** | ✅ Implementado | Modelo `ggml-large-v3-turbo-q5_0.bin` (~547 MB) baixado sob demanda, aceleração Metal (Apple Silicon) e CPU, extração de delta e filtro de alucinações. |
 | **Captura nativa de áudio (`SoundFlow 1.4.2`)** | ✅ Implementado | CoreAudio (macOS) e WASAPI (Windows), seleção de dispositivos reais (`NDI Audio`, USB, Mic), AGC suave e VU. |
 | **Alinhamento de Louvor + F9 (`SlideTracker` + `LiveProjectionRunner`)** | ✅ Testado (unitário + replay) | Tolerância fuzzy de 1 palavra, retorno rápido em 2 palavras fortes, recuperação de descompasso com F9 (~3,8 s) + busca global, anti-oscilação e rollback em falha HTTP. |
@@ -110,11 +110,10 @@ open dist/LyricMind.app
    - Com a conexão salva, o LyricMind sincroniza automaticamente a música ativa do Holyrics a cada 2,5 s.
 2. **Teste com segurança em `Setup → Testes & Simulação`:**
    - Use **Replay WAV** (detecta automaticamente arquivos `.wav` em `data/audio/`) ou **Simular Texto** acompanhando STT, slides e detecção bíblica no próprio monitor da aba de testes.
-3. **Opere em `Louvor` e `Palavra`:**
+3. **Opere na aba `Culto`:**
    - Comece em **`SHADOW MODE`** (amarelo — zero comandos de escrita ao Holyrics) e ative o áudio pelo botão **`● Ativar Áudio`** no topo.
-   - Em **Louvor**, pesquise músicas direto na base do Holyrics ou acompanhe a música sincronizada automaticamente.
-   - Em **Palavra**, use a voz ou a busca manual (rápida ou `Livro + Cap + Vers`).
-   - Quando estiver seguro, alterne **`SHADOW MODE` → `AO VIVO`**.
+   - O palco alterna automaticamente entre **Louvor** e **Palavra** conforme o áudio (ou por clique no seletor lateral), mantendo controles de repertório, slides, versão bíblica e busca sempre visíveis.
+   - Quando estiver seguro, alterne **`SHADOW MODE` → `AO VIVO`** (`Cmd+Shift+S` / `Ctrl+Shift+S`).
 4. **Avalie depois em `Setup → Relatório Pós-Culto`:**
    - Ative o registro local antes do culto para cruzar transcrições do Whisper com as trocas realizadas e julgar acertos, erros e omissões por evento.
 

@@ -417,6 +417,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private double _vuPercent;
 
     private int _selectedTabIndex;
+    private int _selectedCultoMode;
     private int _selectedSetupSection;
     private bool _shadowMode = true;
     private bool _isPaused;
@@ -523,6 +524,17 @@ public sealed partial class MainWindowViewModel : ObservableObject
                 SelectedTabIndex = idx;
             }
         });
+        SelectCultoModeCommand = new RelayCommand(p =>
+        {
+            if (p is string s && int.TryParse(s, out int mode))
+            {
+                SelectedCultoMode = mode;
+            }
+        });
+        StagePrevCommand = new AsyncRelayCommand(() =>
+            IsSermonMode ? StepBibleVerseAsync(-1) : GoToSlideManualAsync(_currentSlideIndex - 1));
+        StageNextCommand = new AsyncRelayCommand(() =>
+            IsSermonMode ? StepBibleVerseAsync(1) : GoToSlideManualAsync(_currentSlideIndex + 1));
         SelectSetupSectionCommand = new RelayCommand(p =>
         {
             if (p is string s && int.TryParse(s, out int idx))
@@ -628,28 +640,9 @@ public sealed partial class MainWindowViewModel : ObservableObject
         get => _selectedTabIndex;
         set
         {
-            int previous = _selectedTabIndex;
-            if (SetField(ref _selectedTabIndex, value))
+            if (SetField(ref _selectedTabIndex, Math.Clamp(value, 0, 1)))
             {
-                if (value == 0)
-                {
-                    _modeRouter.SetManualPhase(ServicePhase.Worship);
-                    if (previous == 1)
-                    {
-                        _ = _auditRecorder.RecordModeSwitchAsync(
-                            null, "Sermon", "Worship", AuditEventOrigin.Manual, ShadowMode, AuditActionOutcome.Observed, detail: "Aba Louvor selecionada manualmente");
-                    }
-                }
-                else if (value == 1)
-                {
-                    _modeRouter.SetManualPhase(ServicePhase.Sermon);
-                    if (previous == 0)
-                    {
-                        _ = _auditRecorder.RecordModeSwitchAsync(
-                            null, "Worship", "Sermon", AuditEventOrigin.Manual, ShadowMode, AuditActionOutcome.Observed, detail: "Aba Palavra selecionada manualmente");
-                    }
-                }
-                else if (value == 2)
+                if (_selectedTabIndex == 1)
                 {
                     _ = RefreshAuditEventsAsync();
                 }
@@ -659,36 +652,119 @@ public sealed partial class MainWindowViewModel : ObservableObject
         }
     }
 
-    private void ApplyTabSelectionUiOnly(int index)
+    public int SelectedCultoMode
     {
-        if (SetField(ref _selectedTabIndex, index, nameof(SelectedTabIndex)))
+        get => _selectedCultoMode;
+        set
         {
-            RaiseTabPropertiesChanged();
+            int clamped = Math.Clamp(value, 0, 1);
+            int previous = _selectedCultoMode;
+            if (SetField(ref _selectedCultoMode, clamped))
+            {
+                if (clamped == 0)
+                {
+                    _modeRouter.SetManualPhase(ServicePhase.Worship);
+                    if (previous == 1)
+                    {
+                        _ = _auditRecorder.RecordModeSwitchAsync(
+                            null, "Sermon", "Worship", AuditEventOrigin.Manual, ShadowMode, AuditActionOutcome.Observed, detail: "Modo Louvor selecionado manualmente");
+                    }
+                }
+                else
+                {
+                    _modeRouter.SetManualPhase(ServicePhase.Sermon);
+                    if (previous == 0)
+                    {
+                        _ = _auditRecorder.RecordModeSwitchAsync(
+                            null, "Worship", "Sermon", AuditEventOrigin.Manual, ShadowMode, AuditActionOutcome.Observed, detail: "Modo Palavra selecionado manualmente");
+                    }
+                }
+
+                RaiseCultoModePropertiesChanged();
+            }
+        }
+    }
+
+    private void ApplyCultoModeUiOnly(int mode)
+    {
+        int clamped = Math.Clamp(mode, 0, 1);
+        if (SetField(ref _selectedCultoMode, clamped, nameof(SelectedCultoMode)))
+        {
+            RaiseCultoModePropertiesChanged();
         }
     }
 
     private void RaiseTabPropertiesChanged()
     {
+        RaisePropertyChanged(nameof(IsCultoTab));
+        RaisePropertyChanged(nameof(IsSetupTab));
         RaisePropertyChanged(nameof(IsWorshipTab));
         RaisePropertyChanged(nameof(IsSermonTab));
-        RaisePropertyChanged(nameof(IsSetupTab));
-        RaisePropertyChanged(nameof(WorshipTabBg));
-        RaisePropertyChanged(nameof(SermonTabBg));
+        RaisePropertyChanged(nameof(CultoTabBg));
         RaisePropertyChanged(nameof(SetupTabBg));
-        RaisePropertyChanged(nameof(WorshipTabFg));
-        RaisePropertyChanged(nameof(SermonTabFg));
+        RaisePropertyChanged(nameof(CultoTabFg));
         RaisePropertyChanged(nameof(SetupTabFg));
     }
 
-    public bool IsWorshipTab => _selectedTabIndex == 0;
-    public bool IsSermonTab => _selectedTabIndex == 1;
-    public bool IsSetupTab => _selectedTabIndex == 2;
-    public string WorshipTabBg => IsWorshipTab ? "#2563EB" : "Transparent";
-    public string SermonTabBg => IsSermonTab ? "#2563EB" : "Transparent";
+    private void RaiseCultoModePropertiesChanged()
+    {
+        RaisePropertyChanged(nameof(IsWorshipMode));
+        RaisePropertyChanged(nameof(IsSermonMode));
+        RaisePropertyChanged(nameof(IsWorshipTab));
+        RaisePropertyChanged(nameof(IsSermonTab));
+        RaisePropertyChanged(nameof(WorshipModeBg));
+        RaisePropertyChanged(nameof(SermonModeBg));
+        RaisePropertyChanged(nameof(WorshipModeFg));
+        RaisePropertyChanged(nameof(SermonModeFg));
+        RaisePropertyChanged(nameof(ActiveModeBadgeText));
+        RaisePropertyChanged(nameof(ActiveModeBadgeColor));
+        RaisePropertyChanged(nameof(StagePrevLabel));
+        RaisePropertyChanged(nameof(StageNextLabel));
+        RaisePropertyChanged(nameof(StageNextHeader));
+        RaisePropertyChanged(nameof(StageCurrentMeta));
+        RaisePropertyChanged(nameof(StageNextMeta));
+        RaisePropertyChanged(nameof(StageHiddenOverlayText));
+        RaisePropertyChanged(nameof(StageHiddenSubtext));
+        RaisePropertyChanged(nameof(StageStatusReason));
+        RaisePropertyChanged(nameof(StageBadgeLabel));
+        RaiseTestMonitorPropertiesChanged();
+    }
+
+    public bool IsCultoTab => _selectedTabIndex == 0;
+    public bool IsSetupTab => _selectedTabIndex == 1;
+    public bool IsWorshipMode => _selectedCultoMode == 0;
+    public bool IsSermonMode => _selectedCultoMode == 1;
+    public bool IsWorshipTab => IsCultoTab && IsWorshipMode;
+    public bool IsSermonTab => IsCultoTab && IsSermonMode;
+    public string CultoTabBg => IsCultoTab ? "#2563EB" : "Transparent";
     public string SetupTabBg => IsSetupTab ? "#2563EB" : "Transparent";
-    public string WorshipTabFg => IsWorshipTab ? "#FFFFFF" : "#64748B";
-    public string SermonTabFg => IsSermonTab ? "#FFFFFF" : "#64748B";
+    public string CultoTabFg => IsCultoTab ? "#FFFFFF" : "#64748B";
     public string SetupTabFg => IsSetupTab ? "#FFFFFF" : "#64748B";
+    public string WorshipModeBg => IsWorshipMode ? "#10B981" : "Transparent";
+    public string SermonModeBg => IsSermonMode ? "#8B5CF6" : "Transparent";
+    public string WorshipModeFg => IsWorshipMode ? "#FFFFFF" : "#94A3B8";
+    public string SermonModeFg => IsSermonMode ? "#FFFFFF" : "#94A3B8";
+    public string ActiveModeBadgeText => IsSermonMode ? "PALAVRA" : "LOUVOR";
+    public string ActiveModeBadgeColor => IsSermonMode ? "#A78BFA" : "#10B981";
+    public string StagePrevLabel => IsSermonMode ? "← Verso ant." : "← Anterior";
+    public string StageNextLabel => IsSermonMode ? "Verso próx. →" : "Próximo →";
+    public string StageNextHeader => IsSermonMode ? "PRÓXIMO VERSÍCULO" : "PRÓXIMO SLIDE";
+    public string StageCurrentMeta => IsSermonMode ? SelectedBibleVersion : CurrentSlideMeta;
+    public string StageNextMeta => IsSermonMode ? BibleContextText : NextSlideMeta;
+    public string StageHiddenOverlayText => IsSermonMode
+        ? BibleHiddenOverlayText
+        : (_runner.IsInLostSyncRecovery ? "F9 · BUSCANDO SLIDE" : "TEXTO OCULTO (F9)");
+    public string StageHiddenSubtext => IsSermonMode
+        ? BibleHiddenSubtext
+        : (_runner.IsInLostSyncRecovery
+            ? "Descompasso detectado — procurando o slide correto automaticamente"
+            : "Instrumental · mantendo posição do slide");
+    public string StageStatusReason => IsSermonMode ? BibleStatusMessage : DecisionReason;
+    public string StageBadgeLabel => IsSermonMode ? BibleContextText : DecisionLabel;
+    public string EmptySessionSongsText => _isHolyricsConnected
+        ? "Nenhuma música aberta ainda nesta sessão."
+        : "Conecte o Holyrics para listar o repertório da sessão.";
+    public bool HasUsedBibleVerses => UsedBibleVerses.Count > 0;
 
     public int SelectedSetupSection
     {
@@ -753,6 +829,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
         RaisePropertyChanged(nameof(IsBibleStagedHidden));
         RaisePropertyChanged(nameof(BibleHiddenOverlayText));
         RaisePropertyChanged(nameof(BibleHiddenSubtext));
+        RaisePropertyChanged(nameof(StageHiddenOverlayText));
+        RaisePropertyChanged(nameof(StageHiddenSubtext));
         RaiseTestMonitorPropertiesChanged();
     }
 
@@ -911,6 +989,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
     public string MicButtonBg => IsMicActive ? "#2BEF4444" : "#1F3B82F6";
     public string RealServiceButtonBg => IsRealServiceActive ? "#2BEF4444" : "#1F10B981";
     public string MicButtonBorder => IsMicActive ? "#EF4444" : "#3B82F6";
+    public string AudioLedColor => IsMicActive ? "#10B981" : "#64748B";
     public string RealServiceButtonBorder => IsRealServiceActive ? "#EF4444" : "#10B981";
 
     public string SongTitle { get => _songTitle; private set => SetField(ref _songTitle, value); }
@@ -931,7 +1010,17 @@ public sealed partial class MainWindowViewModel : ObservableObject
     public bool HasWorshipSearchStatus => !string.IsNullOrWhiteSpace(_worshipSearchStatus);
 
     public string TranscriptLine { get => _transcriptLine; private set => SetField(ref _transcriptLine, value); }
-    public string DecisionLabel { get => _decisionLabel; private set => SetField(ref _decisionLabel, value); }
+    public string DecisionLabel
+    {
+        get => _decisionLabel;
+        private set
+        {
+            if (SetField(ref _decisionLabel, value))
+            {
+                RaisePropertyChanged(nameof(StageBadgeLabel));
+            }
+        }
+    }
     public string DecisionReason
     {
         get => _decisionReason;
@@ -939,6 +1028,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
         {
             if (SetField(ref _decisionReason, value))
             {
+                RaisePropertyChanged(nameof(StageStatusReason));
                 RaisePropertyChanged(nameof(TestMonitorReason));
             }
         }
@@ -968,6 +1058,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
         {
             if (SetField(ref _bibleStatusMessage, value))
             {
+                RaisePropertyChanged(nameof(StageStatusReason));
                 RaisePropertyChanged(nameof(TestMonitorReason));
             }
         }
@@ -1000,7 +1091,18 @@ public sealed partial class MainWindowViewModel : ObservableObject
             }
         }
     }
-    public string BibleContextText { get => _bibleContextText; private set => SetField(ref _bibleContextText, value); }
+    public string BibleContextText
+    {
+        get => _bibleContextText;
+        private set
+        {
+            if (SetField(ref _bibleContextText, value))
+            {
+                RaisePropertyChanged(nameof(StageNextMeta));
+                RaisePropertyChanged(nameof(StageBadgeLabel));
+            }
+        }
+    }
 
     public string HolyricsUrl { get => _holyricsUrl; set => SetField(ref _holyricsUrl, value ?? string.Empty); }
     public string HolyricsToken { get => _holyricsToken; set => SetField(ref _holyricsToken, value ?? string.Empty); }
@@ -1011,6 +1113,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
         {
             if (SetField(ref _selectedBibleVersion, value) && !string.IsNullOrWhiteSpace(value))
             {
+                RaisePropertyChanged(nameof(StageCurrentMeta));
                 _runner.SetCurrentBibleVersion(value);
                 if (_lastReference is not null)
                 {
@@ -1162,6 +1265,9 @@ public sealed partial class MainWindowViewModel : ObservableObject
     public string AuditReportStatusMessage { get => _auditReportStatusMessage; private set => SetField(ref _auditReportStatusMessage, value); }
 
     public ICommand SelectTabCommand { get; }
+    public ICommand SelectCultoModeCommand { get; }
+    public ICommand StagePrevCommand { get; }
+    public ICommand StageNextCommand { get; }
     public ICommand SelectSetupSectionCommand { get; }
     public ICommand ToggleShadowCommand { get; }
     public ICommand TogglePauseCommand { get; }
@@ -1299,6 +1405,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
         RaisePropertyChanged(nameof(CurrentSlideMeta));
         RaisePropertyChanged(nameof(NextSlideText));
         RaisePropertyChanged(nameof(NextSlideMeta));
+        RaisePropertyChanged(nameof(StageCurrentMeta));
+        RaisePropertyChanged(nameof(StageNextMeta));
         RaiseTestMonitorPropertiesChanged();
     }
 

@@ -70,6 +70,7 @@ public sealed partial class MainWindowViewModel
         RaisePropertyChanged(nameof(MicButtonBg));
         RaisePropertyChanged(nameof(RealServiceButtonBg));
         RaisePropertyChanged(nameof(MicButtonBorder));
+        RaisePropertyChanged(nameof(AudioLedColor));
         RaisePropertyChanged(nameof(RealServiceButtonBorder));
     }
 
@@ -268,7 +269,7 @@ public sealed partial class MainWindowViewModel
                 if (ev.Message is not null && ev.Message.StartsWith("Escutando", StringComparison.OrdinalIgnoreCase))
                 {
                     DecisionLabel = "OUVINDO";
-                    TranscriptLine = IsSermonTab
+                    TranscriptLine = IsSermonMode
                         ? "“Ouvindo — fale uma referência (ex.: Romanos 6:10)...”"
                         : "“Ouvindo — cante ou fale um trecho do louvor...”";
                 }
@@ -410,13 +411,10 @@ public sealed partial class MainWindowViewModel
                             ev.TimestampSeconds,
                             route.Note);
 
-                        if (IsWorshipTab || IsSermonTab)
+                        int targetMode = route.TargetPhase == ServicePhase.Sermon ? 1 : 0;
+                        if (_selectedCultoMode != targetMode)
                         {
-                            int targetTab = route.TargetPhase == ServicePhase.Sermon ? 1 : 0;
-                            if (_selectedTabIndex != targetTab)
-                            {
-                                ApplyTabSelectionUiOnly(targetTab);
-                            }
+                            ApplyCultoModeUiOnly(targetMode);
                         }
                     }
 
@@ -508,9 +506,9 @@ public sealed partial class MainWindowViewModel
 
                     if (inSermon)
                     {
-                        if (IsWorshipTab)
+                        if (IsWorshipMode)
                         {
-                            ApplyTabSelectionUiOnly(1);
+                            ApplyCultoModeUiOnly(1);
                         }
 
                         AppendBibleLog($"Erro Holyrics (Palavra): {safe}");
@@ -605,8 +603,8 @@ public sealed partial class MainWindowViewModel
     private string BuildAdaptivePrompt()
     {
         // Combina termos do modo ativo com termos-chave do modo secundário para o Whisper reconhecer
-        // tanto referências bíblicas quanto a letra carregada independentemente da aba selecionada.
-        return IsSermonTab
+        // tanto referências bíblicas quanto a letra carregada independentemente do modo ativo.
+        return IsSermonMode
             ? $"{BiblePrompt} {_activeRawLyrics}"
             : $"{_activeRawLyrics} {BiblePrompt}";
     }

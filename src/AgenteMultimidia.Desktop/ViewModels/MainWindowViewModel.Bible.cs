@@ -47,6 +47,8 @@ public sealed partial class MainWindowViewModel
         {
             UsedBibleVerses.RemoveAt(UsedBibleVerses.Count - 1);
         }
+
+        RaisePropertyChanged(nameof(HasUsedBibleVerses));
     }
 
     private Task ParseBibleInputAsync()

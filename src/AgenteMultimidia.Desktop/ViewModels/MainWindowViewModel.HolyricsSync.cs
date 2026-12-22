@@ -25,6 +25,7 @@ public sealed partial class MainWindowViewModel
         ConnectionStatus = statusLabel;
         RaisePropertyChanged(nameof(IsHolyricsConnected));
         RaisePropertyChanged(nameof(EmptyWorshipStateText));
+        RaisePropertyChanged(nameof(EmptySessionSongsText));
         if (!HasLoadedSong)
         {
             SongTitle = connected ? "Nenhuma música aberta no Holyrics" : "Holyrics não conectado";
@@ -173,9 +174,9 @@ public sealed partial class MainWindowViewModel
                         _ = _auditRecorder.RecordModeSwitchAsync(
                             null, "Worship", "Sermon", AuditEventOrigin.RemoteSync, ShadowMode, AuditActionOutcome.Confirmed,
                             detail: $"Holyrics exibindo Bíblia ({info.Title ?? info.Type})");
-                        if (IsWorshipTab)
+                        if (IsWorshipMode)
                         {
-                            ApplyTabSelectionUiOnly(1);
+                            ApplyCultoModeUiOnly(1);
                         }
                     }
                     else if (showFeedback)
@@ -203,9 +204,9 @@ public sealed partial class MainWindowViewModel
                                 _ = _auditRecorder.RecordModeSwitchAsync(
                                     null, "Sermon", "Worship", AuditEventOrigin.RemoteSync, ShadowMode, AuditActionOutcome.Confirmed,
                                     detail: $"Holyrics exibindo música ({info.Title ?? SongTitle})");
-                                if (IsSermonTab)
+                                if (IsSermonMode)
                                 {
-                                    ApplyTabSelectionUiOnly(0);
+                                    ApplyCultoModeUiOnly(0);
                                 }
                             }
                         }
@@ -276,9 +277,9 @@ public sealed partial class MainWindowViewModel
                     _ = _auditRecorder.RecordModeSwitchAsync(
                         null, "Sermon", "Worship", AuditEventOrigin.RemoteSync, ShadowMode, AuditActionOutcome.Confirmed,
                         detail: $"Holyrics exibindo música ({song.Title})");
-                    if (IsSermonTab)
+                    if (IsSermonMode)
                     {
-                        ApplyTabSelectionUiOnly(0);
+                        ApplyCultoModeUiOnly(0);
                     }
                 }
 

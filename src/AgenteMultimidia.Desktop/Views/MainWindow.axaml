@@ -20,18 +20,14 @@
           <Border HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,2,10,2"
                   Background="{DynamicResource PillBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="9" Padding="3">
             <StackPanel Orientation="Horizontal" Spacing="2">
-              <Button Content="Louvor"
+              <Button Content="Culto"
                       Command="{Binding SelectTabCommand}" CommandParameter="0"
-                      Background="{Binding WorshipTabBg}" Foreground="{Binding WorshipTabFg}"
-                      BorderThickness="0" CornerRadius="6" Padding="14,5" FontWeight="SemiBold" />
-              <Button Content="Palavra"
-                      Command="{Binding SelectTabCommand}" CommandParameter="1"
-                      Background="{Binding SermonTabBg}" Foreground="{Binding SermonTabFg}"
-                      BorderThickness="0" CornerRadius="6" Padding="14,5" FontWeight="SemiBold" />
+                      Background="{Binding CultoTabBg}" Foreground="{Binding CultoTabFg}"
+                      BorderThickness="0" CornerRadius="6" Padding="16,5" FontWeight="SemiBold" />
               <Button Content="Setup"
-                      Command="{Binding SelectTabCommand}" CommandParameter="2"
+                      Command="{Binding SelectTabCommand}" CommandParameter="1"
                       Background="{Binding SetupTabBg}" Foreground="{Binding SetupTabFg}"
-                      BorderThickness="0" CornerRadius="6" Padding="14,5" FontWeight="SemiBold" />
+                      BorderThickness="0" CornerRadius="6" Padding="16,5" FontWeight="SemiBold" />
             </StackPanel>
           </Border>
 
@@ -83,292 +79,253 @@
       </Grid>
     </Border>
 
-    <!-- ABA 1: LOUVOR (LAYOUT PADRÃO: Lista à esquerda | Monitores + Barra de Ação + Transcrição à direita) -->
-    <Grid Grid.Row="1" IsVisible="{Binding IsWorshipTab}" Margin="16">
+    <!-- ABA 1: CULTO UNIFICADO (LOUVOR ↔ PALAVRA sem trocar de aba: Lateral contextual | Palco único à direita) -->
+    <Grid Grid.Row="1" IsVisible="{Binding IsCultoTab}" Margin="16">
       <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="1*" MinWidth="250" MaxWidth="360" />
+        <ColumnDefinition Width="1*" MinWidth="265" MaxWidth="375" />
         <ColumnDefinition Width="16" />
         <ColumnDefinition Width="2.5*" MinWidth="480" />
       </Grid.ColumnDefinitions>
 
-      <!-- Esquerda: Busca Holyrics + Repertório da Sessão + Slides Ativos -->
+      <!-- Esquerda: Seletor/Indicador de Modo (Louvor ↔ Palavra) + Controles Contextuais Sempre Visíveis -->
       <Border Grid.Column="0" Classes="card" Padding="14">
-        <DockPanel>
-          <StackPanel DockPanel.Dock="Top" Spacing="8" Margin="0,0,0,10">
-            <DockPanel LastChildFill="True">
-              <Button DockPanel.Dock="Right" Content="↻ Holyrics" Classes="secondary"
-                      Command="{Binding SyncHolyricsCommand}" Padding="9,4" FontSize="11.5"
-                      Margin="10,0,0,0" VerticalAlignment="Center" />
-              <TextBlock Text="LOUVOR · HOLYRICS" FontSize="11" Foreground="{DynamicResource TextSecondary}" FontWeight="SemiBold" VerticalAlignment="Center" />
-            </DockPanel>
-
-            <!-- Busca de Louvor na base do Holyrics (estilo Holyrics) -->
-            <DockPanel>
-              <Button DockPanel.Dock="Right" Content="Buscar" Classes="secondary"
-                      Command="{Binding SearchHolyricsSongsCommand}" Margin="6,0,0,0" Padding="10,6" FontSize="12" />
-              <TextBox Text="{Binding WorshipSearchQuery}" PlaceholderText="Pesquisar música ou trecho..." FontSize="12" />
-            </DockPanel>
-
-            <TextBlock Text="{Binding WorshipSearchStatus}" IsVisible="{Binding HasWorshipSearchStatus}"
-                       FontSize="11" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
-
-            <!-- Resultados da busca no Holyrics -->
-            <Border IsVisible="{Binding HasWorshipSearchResults}"
-                    Background="{DynamicResource SubCardBg}" BorderBrush="#3B82F6" BorderThickness="1"
-                    CornerRadius="8" Padding="6" MaxHeight="140">
-              <ScrollViewer>
-                <ItemsControl ItemsSource="{Binding HolyricsSearchResults}">
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="proj:HolyricsSongSummary">
-                      <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectHolyricsSongCommand}"
-                              CommandParameter="{Binding}"
-                              HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
-                              Background="Transparent" BorderThickness="0" CornerRadius="6" Padding="8,5" Margin="0,0,0,2">
-                        <TextBlock Text="{Binding DisplayLabel}" FontSize="12" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis" />
-                      </Button>
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
-              </ScrollViewer>
+        <Grid RowDefinitions="Auto,*">
+          <!-- Indicador/Alternador de Modo no topo da lateral (muda automaticamente pela IA ou por clique manual) -->
+          <StackPanel Grid.Row="0" Spacing="8" Margin="0,0,0,10">
+            <Border Background="{DynamicResource PillBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="9" Padding="3">
+              <UniformGrid Columns="2">
+                <Button Content="Louvor"
+                        Command="{Binding SelectCultoModeCommand}" CommandParameter="0"
+                        Background="{Binding WorshipModeBg}" Foreground="{Binding WorshipModeFg}"
+                        BorderThickness="0" CornerRadius="6" Padding="10,6" FontSize="12.5" FontWeight="SemiBold"
+                        HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                        ToolTip.Tip="Modo Louvor (alterna automaticamente ao cantar ou por clique manual)" />
+                <Button Content="Palavra"
+                        Command="{Binding SelectCultoModeCommand}" CommandParameter="1"
+                        Background="{Binding SermonModeBg}" Foreground="{Binding SermonModeFg}"
+                        BorderThickness="0" CornerRadius="6" Padding="10,6" FontSize="12.5" FontWeight="SemiBold"
+                        HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                        ToolTip.Tip="Modo Palavra (alterna automaticamente ao citar um versículo ou por clique manual)" />
+              </UniformGrid>
             </Border>
+          </StackPanel>
 
-            <!-- Repertório curto da sessão (músicas acessadas/sincronizadas no Holyrics) -->
-            <StackPanel IsVisible="{Binding HasSessionSongs}" Spacing="4">
-              <TextBlock Text="REPERTÓRIO DA SESSÃO" FontSize="10" Foreground="{DynamicResource TextMuted}" FontWeight="Bold"
-                         ToolTip.Tip="Músicas abertas ou buscadas no Holyrics nesta sessão (a API do Holyrics não expõe a playlist do culto)" />
-              <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1"
-                      CornerRadius="8" Padding="4" MaxHeight="92">
+          <!-- MODO LOUVOR: Busca Holyrics + Repertório da Sessão + Slides Ativos (sempre visíveis mesmo desconectado) -->
+          <DockPanel Grid.Row="1" IsVisible="{Binding IsWorshipMode}">
+            <StackPanel DockPanel.Dock="Top" Spacing="8" Margin="0,0,0,10">
+              <DockPanel LastChildFill="True">
+                <Button DockPanel.Dock="Right" Content="↻ Holyrics" Classes="secondary"
+                        Command="{Binding SyncHolyricsCommand}" Padding="9,4" FontSize="11.5"
+                        Margin="10,0,0,0" VerticalAlignment="Center" />
+                <TextBlock Text="LOUVOR · HOLYRICS" FontSize="11" Foreground="{DynamicResource TextSecondary}" FontWeight="SemiBold" VerticalAlignment="Center" />
+              </DockPanel>
+
+              <!-- Busca de Louvor na base do Holyrics -->
+              <DockPanel>
+                <Button DockPanel.Dock="Right" Content="Buscar" Classes="secondary"
+                        Command="{Binding SearchHolyricsSongsCommand}" Margin="6,0,0,0" Padding="10,6" FontSize="12" />
+                <TextBox Text="{Binding WorshipSearchQuery}" PlaceholderText="Pesquisar música ou trecho..." FontSize="12" />
+              </DockPanel>
+
+              <TextBlock Text="{Binding WorshipSearchStatus}" IsVisible="{Binding HasWorshipSearchStatus}"
+                         FontSize="11" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+
+              <!-- Resultados da busca no Holyrics -->
+              <Border IsVisible="{Binding HasWorshipSearchResults}"
+                      Background="{DynamicResource SubCardBg}" BorderBrush="#3B82F6" BorderThickness="1"
+                      CornerRadius="8" Padding="6" MaxHeight="132">
                 <ScrollViewer>
-                  <ItemsControl ItemsSource="{Binding SessionSongs}">
+                  <ItemsControl ItemsSource="{Binding HolyricsSearchResults}">
                     <ItemsControl.ItemTemplate>
                       <DataTemplate x:DataType="proj:HolyricsSongSummary">
                         <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectHolyricsSongCommand}"
                                 CommandParameter="{Binding}"
                                 HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
-                                Background="Transparent" BorderThickness="0" CornerRadius="5" Padding="7,4" Margin="0,0,0,1">
-                          <TextBlock Text="{Binding DisplayLabel}" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis" />
+                                Background="Transparent" BorderThickness="0" CornerRadius="6" Padding="8,5" Margin="0,0,0,2">
+                          <TextBlock Text="{Binding DisplayLabel}" FontSize="12" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis" />
                         </Button>
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
                   </ItemsControl>
                 </ScrollViewer>
               </Border>
+
+              <!-- Repertório da sessão (sempre visível mesmo com Holyrics desconectado) -->
+              <StackPanel Spacing="4">
+                <TextBlock Text="REPERTÓRIO DA SESSÃO" FontSize="10" Foreground="{DynamicResource TextMuted}" FontWeight="Bold"
+                           ToolTip.Tip="Músicas abertas ou buscadas no Holyrics nesta sessão (a API do Holyrics não expõe a playlist do culto)" />
+                <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1"
+                        CornerRadius="8" Padding="6" MinHeight="46" MaxHeight="96">
+                  <Grid>
+                    <TextBlock IsVisible="{Binding !HasSessionSongs}"
+                               Text="{Binding EmptySessionSongsText}"
+                               FontSize="11" Foreground="{DynamicResource TextMuted}"
+                               VerticalAlignment="Center" TextWrapping="Wrap" />
+                    <ScrollViewer IsVisible="{Binding HasSessionSongs}">
+                      <ItemsControl ItemsSource="{Binding SessionSongs}">
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="proj:HolyricsSongSummary">
+                            <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectHolyricsSongCommand}"
+                                    CommandParameter="{Binding}"
+                                    HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                    Background="Transparent" BorderThickness="0" CornerRadius="5" Padding="6,4" Margin="0,0,0,1">
+                              <TextBlock Text="{Binding DisplayLabel}" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis" />
+                            </Button>
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                    </ScrollViewer>
+                  </Grid>
+                </Border>
+              </StackPanel>
+
+              <Separator Background="{DynamicResource BorderSubtle}" />
+              <DockPanel>
+                <TextBlock Text="SLIDES ATIVOS" FontSize="10" Foreground="{DynamicResource TextMuted}" FontWeight="Bold" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding SongTitle}" FontSize="12.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                           HorizontalAlignment="Right" Margin="8,0,0,0" VerticalAlignment="Center" />
+              </DockPanel>
             </StackPanel>
 
-            <Separator Background="{DynamicResource BorderSubtle}" />
-            <TextBlock Text="{Binding SongTitle}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-          </StackPanel>
+            <!-- Lista de Slides (sempre visível; vazia com aviso claro quando desconectado) -->
+            <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="8">
+              <Grid>
+                <TextBlock IsVisible="{Binding !HasLoadedSong}"
+                           Text="{Binding EmptyWorshipStateText}"
+                           FontSize="12" Foreground="{DynamicResource TextSecondary}"
+                           TextAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" LineHeight="18" Margin="8" />
 
-          <Grid>
-            <Border IsVisible="{Binding !HasLoadedSong}"
-                    Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1"
-                    CornerRadius="10" Padding="16" VerticalAlignment="Center">
-              <TextBlock Text="{Binding EmptyWorshipStateText}"
-                         FontSize="12.5" Foreground="{DynamicResource TextSecondary}"
-                         TextAlignment="Center" TextWrapping="Wrap" LineHeight="19" />
+                <ScrollViewer IsVisible="{Binding HasLoadedSong}">
+                  <ItemsControl ItemsSource="{Binding Slides}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:SlideItemViewModel">
+                        <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectSlideCommand}"
+                                CommandParameter="{Binding}"
+                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                Background="{Binding BackgroundColor}" BorderBrush="{Binding BorderColor}" BorderThickness="1.5"
+                                CornerRadius="9" Padding="11,9" Margin="0,0,0,8">
+                          <StackPanel Spacing="4">
+                            <DockPanel>
+                              <TextBlock Text="{Binding Header}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" />
+                              <TextBlock DockPanel.Dock="Right" Text="{Binding BadgeText}" FontSize="10.5" FontWeight="Bold" Foreground="#D97706" />
+                            </DockPanel>
+                            <TextBlock Text="{Binding Text}" FontSize="12" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" LineHeight="17" />
+                          </StackPanel>
+                        </Button>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </ScrollViewer>
+              </Grid>
             </Border>
+          </DockPanel>
 
-            <ScrollViewer IsVisible="{Binding HasLoadedSong}">
-              <ItemsControl ItemsSource="{Binding Slides}">
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate x:DataType="vm:SlideItemViewModel">
-                    <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectSlideCommand}"
-                            CommandParameter="{Binding}"
-                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
-                            Background="{Binding BackgroundColor}" BorderBrush="{Binding BorderColor}" BorderThickness="1.5"
-                            CornerRadius="9" Padding="11,9" Margin="0,0,0,8">
-                      <StackPanel Spacing="4">
-                        <DockPanel>
-                          <TextBlock Text="{Binding Header}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" />
-                          <TextBlock DockPanel.Dock="Right" Text="{Binding BadgeText}" FontSize="10.5" FontWeight="Bold" Foreground="#D97706" />
-                        </DockPanel>
-                        <TextBlock Text="{Binding Text}" FontSize="12" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" LineHeight="17" />
-                      </StackPanel>
-                    </Button>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-            </ScrollViewer>
-          </Grid>
-        </DockPanel>
+          <!-- MODO PALAVRA: Versão + Busca Manual + Versículos Utilizados (sempre visíveis) -->
+          <DockPanel Grid.Row="1" IsVisible="{Binding IsSermonMode}">
+            <StackPanel DockPanel.Dock="Top" Spacing="8" Margin="0,0,0,10">
+              <DockPanel>
+                <TextBlock Text="PALAVRA · BÍBLIA" FontSize="11" Foreground="{DynamicResource TextSecondary}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                  <TextBlock Text="Versão:" FontSize="11.5" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" />
+                  <ComboBox ItemsSource="{Binding BibleVersions}" SelectedItem="{Binding SelectedBibleVersion}" Width="82" FontSize="11.5" />
+                </StackPanel>
+              </DockPanel>
+
+              <TextBlock Text="{Binding BibleContextText}" FontSize="12" FontWeight="SemiBold" Foreground="#A78BFA" />
+
+              <!-- Busca rápida por texto (ex.: João 3:16 ou Sl 23) -->
+              <DockPanel>
+                <Button DockPanel.Dock="Right" Content="Buscar" Classes="secondary" Command="{Binding ParseBibleCommand}" Margin="6,0,0,0" Padding="10,6" FontSize="12" />
+                <TextBox Text="{Binding BibleInput}" PlaceholderText="Ex.: João 3:16 ou Sl 23" FontSize="12" />
+              </DockPanel>
+
+              <!-- Busca estruturada estilo Holyrics: Livro + Cap + Vers + Ir -->
+              <Grid ColumnDefinitions="*,46,46,Auto">
+                <ComboBox Grid.Column="0" ItemsSource="{Binding BibleBooks}" SelectedItem="{Binding ManualBibleBook}" HorizontalAlignment="Stretch" FontSize="11.5" Margin="0,0,4,0" />
+                <TextBox Grid.Column="1" Text="{Binding ManualBibleChapter}" PlaceholderText="Cap" FontSize="12" Padding="6,6" Margin="0,0,4,0" />
+                <TextBox Grid.Column="2" Text="{Binding ManualBibleVerse}" PlaceholderText="Vers" FontSize="12" Padding="6,6" Margin="0,0,4,0" />
+                <Button Grid.Column="3" Content="Ir" Classes="primary" Command="{Binding JumpManualBibleCommand}" Padding="10,6" FontSize="12" />
+              </Grid>
+
+              <Separator Background="{DynamicResource BorderSubtle}" />
+              <TextBlock Text="VERSÍCULOS UTILIZADOS" FontSize="10" Foreground="{DynamicResource TextMuted}" FontWeight="Bold" />
+            </StackPanel>
+
+            <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="10" Padding="8">
+              <Grid>
+                <TextBlock IsVisible="{Binding !HasUsedBibleVerses}"
+                           Text="Os versículos detectados ou projetados neste culto aparecerão aqui."
+                           FontSize="12" Foreground="{DynamicResource TextMuted}"
+                           TextAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" Margin="8" />
+
+                <ScrollViewer IsVisible="{Binding HasUsedBibleVerses}">
+                  <ItemsControl ItemsSource="{Binding UsedBibleVerses}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:UsedBibleVerseItem">
+                        <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectUsedVerseCommand}"
+                                CommandParameter="{Binding}"
+                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                Background="{DynamicResource ItemBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1"
+                                CornerRadius="8" Padding="10,8" Margin="0,0,0,6">
+                          <DockPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                              <TextBlock Text="{Binding TimestampLabel}" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding StatusBadge}" FontSize="10.5" FontWeight="Bold" Foreground="{Binding BadgeColor}" VerticalAlignment="Center" />
+                            </StackPanel>
+                            <TextBlock Text="{Binding DisplayTitle}" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                          </DockPanel>
+                        </Button>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </ScrollViewer>
+              </Grid>
+            </Border>
+          </DockPanel>
+        </Grid>
       </Border>
 
-      <!-- Direita: Monitores + Barra Padronizada + Transcrição -->
+      <!-- Direita: Palco Unificado (Monitores + Barra de Controles Adaptativa + Fita de Transcrição) -->
       <Grid Grid.Column="2" RowDefinitions="*,Auto,Auto">
-        <!-- 1. Monitores Lado a Lado -->
+        <!-- 1. Monitores Lado a Lado (mesma posição em Louvor e Palavra — transição fluida sem pular de tela) -->
         <UniformGrid Grid.Row="0" Columns="2" Margin="0,0,0,12">
+          <!-- Card NO AR / SIMULADO -->
           <Border Background="{DynamicResource CardBg}" BorderBrush="{Binding OnAirBorderColor}" BorderThickness="2" CornerRadius="12" Padding="18" Margin="0,0,6,0">
             <Grid RowDefinitions="Auto,*">
               <DockPanel Grid.Row="0" Margin="0,0,0,8">
-                <TextBlock Text="{Binding OnAirLabel}" FontSize="11.5" FontWeight="Bold" Foreground="{Binding OnAirLabelColor}" />
-                <TextBlock Text="{Binding CurrentSlideMeta}" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Right" />
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                  <Border Background="{DynamicResource BadgeBg}" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding ActiveModeBadgeText}" FontSize="10.5" FontWeight="Bold" Foreground="{Binding ActiveModeBadgeColor}" />
+                  </Border>
+                  <TextBlock Text="{Binding OnAirLabel}" FontSize="11.5" FontWeight="Bold" Foreground="{Binding OnAirLabelColor}" VerticalAlignment="Center" />
+                </StackPanel>
+                <TextBlock Text="{Binding StageCurrentMeta}" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Right" VerticalAlignment="Center" />
               </DockPanel>
 
               <Grid Grid.Row="1">
-                <TextBlock Text="{Binding CurrentSlideText}"
+                <!-- Conteúdo Louvor -->
+                <TextBlock IsVisible="{Binding IsWorshipMode}"
+                           Text="{Binding CurrentSlideText}"
                            Opacity="{Binding StageTextOpacity}"
                            FontSize="22" FontWeight="SemiBold" LineHeight="30"
                            TextAlignment="Center" VerticalAlignment="Center" HorizontalAlignment="Center"
                            TextWrapping="Wrap" />
 
-                <Border IsVisible="{Binding IsTextHidden}"
-                        Background="{DynamicResource OverlayBg}" BorderBrush="#D97706" BorderThickness="1.5"
-                        CornerRadius="10" Padding="16,10"
-                        HorizontalAlignment="Center" VerticalAlignment="Center">
-                  <StackPanel Spacing="2" HorizontalAlignment="Center">
-                    <TextBlock Text="TEXTO OCULTO (F9)" FontSize="13" FontWeight="Bold" Foreground="#FBBF24" HorizontalAlignment="Center" />
-                    <TextBlock Text="Instrumental · mantendo posição do slide" FontSize="11.5" Foreground="#E2E8F0" HorizontalAlignment="Center" />
-                  </StackPanel>
-                </Border>
-              </Grid>
-            </Grid>
-          </Border>
-
-          <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="12" Padding="18" Margin="6,0,0,0">
-            <Grid RowDefinitions="Auto,*">
-              <DockPanel Grid.Row="0" Margin="0,0,0,8">
-                <TextBlock Text="PRÓXIMO SLIDE" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" />
-                <TextBlock Text="{Binding NextSlideMeta}" FontSize="11.5" Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Right" />
-              </DockPanel>
-              <TextBlock Grid.Row="1" Text="{Binding NextSlideText}" FontSize="18" Foreground="{DynamicResource TextSecondary}" LineHeight="26"
-                         TextAlignment="Center" VerticalAlignment="Center" HorizontalAlignment="Center"
-                         TextWrapping="Wrap" />
-            </Grid>
-          </Border>
-        </UniformGrid>
-
-        <!-- 2. Barra de Controles Centralizada (exclusiva de operação ao vivo / SHADOW) -->
-        <Border Grid.Row="1" Classes="card" Padding="12,10" Margin="0,0,0,12">
-          <WrapPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
-            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,2" VerticalAlignment="Center">
-              <Button Content="← Anterior" Classes="secondary" Command="{Binding PrevSlideCommand}" />
-              <Button Content="Próximo →" Classes="primary" Command="{Binding NextSlideCommand}" />
-              <Button Content="{Binding HideTextButtonLabel}"
-                      Command="{Binding ToggleHideTextCommand}"
-                      Background="{Binding HideTextButtonBg}" BorderBrush="{Binding HideTextButtonBorder}"
-                      Foreground="#D97706" FontWeight="SemiBold" />
-              <Border Width="1" Height="18" Background="{DynamicResource BorderSubtle}" Margin="4,0" VerticalAlignment="Center" />
-              <CheckBox Content="F9 no Instrumental" IsChecked="{Binding AutoHideInstrumental}" FontSize="12" VerticalAlignment="Center" />
-            </StackPanel>
-          </WrapPanel>
-        </Border>
-
-        <!-- 3. Fita de Transcrição ao Vivo (Whisper + STT) -->
-        <Border Grid.Row="2" Classes="card" Padding="14,12">
-          <StackPanel Spacing="6">
-            <DockPanel>
-              <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <TextBlock Text="{Binding EngineStatus}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
-                <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
-                  <TextBlock Text="{Binding LatencyText, StringFormat='STT: {0}'}" FontSize="11" FontWeight="SemiBold" Foreground="#10B981" />
-                </Border>
-                <Border Background="{DynamicResource BadgeBg}" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
-                  <TextBlock Text="{Binding DecisionLabel}" FontSize="11" FontWeight="Bold" Foreground="#10B981" />
-                </Border>
-              </StackPanel>
-              <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Right" VerticalAlignment="Center">
-                <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                  <TextBlock Text="Áudio" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" />
-                  <ProgressBar Minimum="0" Maximum="100" Value="{Binding VuPercent}" Width="72" Height="6" CornerRadius="3" Foreground="#10B981" VerticalAlignment="Center" />
-                </StackPanel>
-                <TextBlock Text="{Binding ConfidencePercent, StringFormat='Confiança: {0:0}%'}"
-                           FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" />
-              </StackPanel>
-            </DockPanel>
-            <ProgressBar Minimum="0" Maximum="100" Value="{Binding ConfidencePercent}" Height="5" CornerRadius="3" />
-            <TextBlock Text="{Binding TranscriptLine}" FontSize="14.5" FontStyle="Italic" TextWrapping="Wrap" />
-            <TextBlock Text="{Binding DecisionReason}" FontSize="12" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
-          </StackPanel>
-        </Border>
-      </Grid>
-    </Grid>
-
-    <!-- ABA 2: PALAVRA (MESMA ESTRUTURA DO LOUVOR: Log à esquerda | Monitores + Barra de Ação + Transcrição à direita) -->
-    <Grid Grid.Row="1" IsVisible="{Binding IsSermonTab}" Margin="16">
-      <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="1*" MinWidth="250" MaxWidth="360" />
-        <ColumnDefinition Width="16" />
-        <ColumnDefinition Width="2.5*" MinWidth="480" />
-      </Grid.ColumnDefinitions>
-
-      <!-- Esquerda: Busca estilo Holyrics (Rápida + Livro/Cap/Vers) + Versículos Utilizados -->
-      <Border Grid.Column="0" Classes="card" Padding="14">
-        <DockPanel>
-          <StackPanel DockPanel.Dock="Top" Spacing="8" Margin="0,0,0,10">
-            <TextBlock Text="BÍBLIA · BUSCA MANUAL" FontSize="11" Foreground="{DynamicResource TextSecondary}" FontWeight="SemiBold" />
-            <TextBlock Text="{Binding BibleContextText}" FontSize="12" FontWeight="SemiBold" Foreground="#10B981" />
-
-            <!-- Busca rápida por texto (ex.: João 3:16 ou Sl 23) -->
-            <DockPanel>
-              <Button DockPanel.Dock="Right" Content="Buscar" Classes="secondary" Command="{Binding ParseBibleCommand}" Margin="6,0,0,0" Padding="10,6" FontSize="12" />
-              <TextBox Text="{Binding BibleInput}" PlaceholderText="Ex.: João 3:16 ou Sl 23" FontSize="12" />
-            </DockPanel>
-
-            <!-- Busca estruturada estilo Holyrics: Livro + Cap + Vers + Ir -->
-            <Grid ColumnDefinitions="*,48,48,Auto">
-              <ComboBox Grid.Column="0" ItemsSource="{Binding BibleBooks}" SelectedItem="{Binding ManualBibleBook}" HorizontalAlignment="Stretch" FontSize="11.5" Margin="0,0,4,0" />
-              <TextBox Grid.Column="1" Text="{Binding ManualBibleChapter}" PlaceholderText="Cap" FontSize="12" Padding="6,6" Margin="0,0,4,0" />
-              <TextBox Grid.Column="2" Text="{Binding ManualBibleVerse}" PlaceholderText="Vers" FontSize="12" Padding="6,6" Margin="0,0,4,0" />
-              <Button Grid.Column="3" Content="Ir" Classes="primary" Command="{Binding JumpManualBibleCommand}" Padding="10,6" FontSize="12" />
-            </Grid>
-
-            <Separator Background="{DynamicResource BorderSubtle}" />
-            <TextBlock Text="VERSÍCULOS UTILIZADOS" FontSize="10.5" Foreground="{DynamicResource TextMuted}" FontWeight="Bold" />
-          </StackPanel>
-
-          <ScrollViewer>
-            <ItemsControl ItemsSource="{Binding UsedBibleVerses}">
-              <ItemsControl.ItemTemplate>
-                <DataTemplate x:DataType="vm:UsedBibleVerseItem">
-                  <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectUsedVerseCommand}"
-                          CommandParameter="{Binding}"
-                          HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
-                          Background="{DynamicResource ItemBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1"
-                          CornerRadius="8" Padding="10,8" Margin="0,0,0,6">
-                    <DockPanel>
-                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding TimestampLabel}" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding StatusBadge}" FontSize="10.5" FontWeight="Bold" Foreground="{Binding BadgeColor}" VerticalAlignment="Center" />
-                      </StackPanel>
-                      <TextBlock Text="{Binding DisplayTitle}" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                    </DockPanel>
-                  </Button>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
-          </ScrollViewer>
-        </DockPanel>
-      </Border>
-
-      <!-- Direita: Monitores + Barra Padronizada + Transcrição -->
-      <Grid Grid.Column="2" RowDefinitions="*,Auto,Auto">
-        <!-- 1. Monitores Lado a Lado (mesma posição do Louvor) -->
-        <UniformGrid Grid.Row="0" Columns="2" Margin="0,0,0,12">
-          <Border Background="{DynamicResource CardBg}" BorderBrush="{Binding OnAirBorderColor}" BorderThickness="2" CornerRadius="12" Padding="18" Margin="0,0,6,0">
-            <Grid RowDefinitions="Auto,*">
-              <DockPanel Grid.Row="0" Margin="0,0,0,8">
-                <TextBlock Text="{Binding OnAirLabel}" FontSize="11.5" FontWeight="Bold" Foreground="{Binding OnAirLabelColor}" />
-                <TextBlock Text="{Binding SelectedBibleVersion}" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Right" />
-              </DockPanel>
-
-              <Grid Grid.Row="1">
-                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <!-- Conteúdo Palavra -->
+                <ScrollViewer IsVisible="{Binding IsSermonMode}" VerticalScrollBarVisibility="Auto">
                   <StackPanel Spacing="10" VerticalAlignment="Center" HorizontalAlignment="Stretch" Opacity="{Binding StageTextOpacity}">
                     <TextBlock Text="{Binding DetectedReferenceText}"
                                FontSize="18" FontWeight="Bold"
-                               TextAlignment="Center"
-                               TextWrapping="Wrap" />
+                               TextAlignment="Center" TextWrapping="Wrap" />
                     <TextBlock Text="{Binding BiblePreviewSourceText}"
                                FontSize="11.5" FontWeight="SemiBold"
                                Foreground="{DynamicResource TextMuted}"
-                               TextAlignment="Center"
-                               TextWrapping="Wrap" />
+                               TextAlignment="Center" TextWrapping="Wrap" />
                     <TextBlock Text="{Binding CurrentVersePreviewText}"
                                IsVisible="{Binding !HasConsultationPreview}"
                                FontSize="14.5" LineHeight="22"
                                Foreground="{DynamicResource TextSecondary}"
-                               TextAlignment="Center"
-                               TextWrapping="Wrap" />
+                               TextAlignment="Center" TextWrapping="Wrap" />
                     <Border IsVisible="{Binding HasConsultationPreview}"
                             Background="{DynamicResource SubCardBg}"
                             BorderBrush="#D97706" BorderThickness="1"
@@ -388,53 +345,65 @@
                   </StackPanel>
                 </ScrollViewer>
 
+                <!-- Overlay unificado F9 (Instrumental / Busca Global / Backstage Bíblia) -->
                 <Border IsVisible="{Binding IsTextHidden}"
                         Background="{DynamicResource OverlayBg}" BorderBrush="#D97706" BorderThickness="1.5"
                         CornerRadius="10" Padding="16,10" MaxWidth="360"
                         HorizontalAlignment="Center" VerticalAlignment="Center">
-                  <StackPanel Spacing="4">
-                    <TextBlock Text="{Binding BibleHiddenOverlayText}" FontSize="12.5" FontWeight="Bold" Foreground="#FBBF24" TextAlignment="Center" TextWrapping="Wrap" />
-                    <TextBlock Text="{Binding BibleHiddenSubtext}" FontSize="11" Foreground="{DynamicResource TextSecondary}" TextAlignment="Center" TextWrapping="Wrap" />
+                  <StackPanel Spacing="4" HorizontalAlignment="Center">
+                    <TextBlock Text="{Binding StageHiddenOverlayText}" FontSize="12.5" FontWeight="Bold" Foreground="#FBBF24" TextAlignment="Center" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding StageHiddenSubtext}" FontSize="11" Foreground="{DynamicResource TextSecondary}" TextAlignment="Center" TextWrapping="Wrap" />
                   </StackPanel>
                 </Border>
               </Grid>
             </Grid>
           </Border>
 
+          <!-- Card PRÓXIMO -->
           <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="12" Padding="18" Margin="6,0,0,0">
             <Grid RowDefinitions="Auto,*">
               <DockPanel Grid.Row="0" Margin="0,0,0,8">
-                <TextBlock Text="PRÓXIMO VERSÍCULO" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" />
-                <TextBlock Text="{Binding BibleContextText}" FontSize="11.5" Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Right" />
+                <TextBlock Text="{Binding StageNextHeader}" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" />
+                <TextBlock Text="{Binding StageNextMeta}" FontSize="11.5" Foreground="{DynamicResource TextMuted}" HorizontalAlignment="Right" />
               </DockPanel>
-              <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
-                <StackPanel Spacing="10" VerticalAlignment="Center" HorizontalAlignment="Stretch">
-                  <TextBlock Text="{Binding NextBibleHint}" FontSize="15.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}"
-                             TextAlignment="Center" TextWrapping="Wrap" />
-                  <TextBlock Text="{Binding NextVersePreviewText}"
-                             IsVisible="{Binding !HasConsultationPreview}"
-                             FontSize="13.5" LineHeight="21" Foreground="{DynamicResource TextMuted}"
-                             TextAlignment="Center" TextWrapping="Wrap" />
-                  <Border IsVisible="{Binding HasConsultationPreview}"
-                          Background="{DynamicResource CardBg}"
-                          BorderBrush="#64748B" BorderThickness="1"
-                          CornerRadius="8" Padding="12,10">
-                    <StackPanel Spacing="6">
-                      <TextBlock Text="{Binding ConsultationNextHeader}"
-                                 FontSize="12" FontWeight="SemiBold" Foreground="#FBBF24"
-                                 TextAlignment="Center" TextWrapping="Wrap" />
-                      <TextBlock Text="{Binding ConsultationNextText}"
-                                 FontSize="14.5" LineHeight="22" Foreground="{DynamicResource TextSecondary}"
-                                 TextAlignment="Center" TextWrapping="Wrap" />
-                    </StackPanel>
-                  </Border>
-                </StackPanel>
-              </ScrollViewer>
+
+              <Grid Grid.Row="1">
+                <!-- Próximo Slide (Louvor) -->
+                <TextBlock IsVisible="{Binding IsWorshipMode}"
+                           Text="{Binding NextSlideText}" FontSize="18" Foreground="{DynamicResource TextSecondary}" LineHeight="26"
+                           TextAlignment="Center" VerticalAlignment="Center" HorizontalAlignment="Center"
+                           TextWrapping="Wrap" />
+
+                <!-- Próximo Versículo (Palavra) -->
+                <ScrollViewer IsVisible="{Binding IsSermonMode}" VerticalScrollBarVisibility="Auto">
+                  <StackPanel Spacing="10" VerticalAlignment="Center" HorizontalAlignment="Stretch">
+                    <TextBlock Text="{Binding NextBibleHint}" FontSize="15.5" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}"
+                               TextAlignment="Center" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding NextVersePreviewText}"
+                               IsVisible="{Binding !HasConsultationPreview}"
+                               FontSize="13.5" LineHeight="21" Foreground="{DynamicResource TextMuted}"
+                               TextAlignment="Center" TextWrapping="Wrap" />
+                    <Border IsVisible="{Binding HasConsultationPreview}"
+                            Background="{DynamicResource CardBg}"
+                            BorderBrush="#64748B" BorderThickness="1"
+                            CornerRadius="8" Padding="12,10">
+                      <StackPanel Spacing="6">
+                        <TextBlock Text="{Binding ConsultationNextHeader}"
+                                   FontSize="12" FontWeight="SemiBold" Foreground="#FBBF24"
+                                   TextAlignment="Center" TextWrapping="Wrap" />
+                        <TextBlock Text="{Binding ConsultationNextText}"
+                                   FontSize="14.5" LineHeight="22" Foreground="{DynamicResource TextSecondary}"
+                                   TextAlignment="Center" TextWrapping="Wrap" />
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+                </ScrollViewer>
+              </Grid>
             </Grid>
           </Border>
         </UniformGrid>
 
-        <!-- 2. Barra de Controles Centralizada + Sugestão de Versão (quando detectada na leitura) -->
+        <!-- 2. Barra de Controles Unificada e Adaptativa + Sugestão de Versão Bíblica -->
         <StackPanel Grid.Row="1" Spacing="8" Margin="0,0,0,12">
           <Border IsVisible="{Binding HasVersionSuggestion}"
                   Background="#1F3B82F6" BorderBrush="#3B82F6" BorderThickness="1" CornerRadius="10" Padding="12,8">
@@ -450,22 +419,23 @@
           <Border Classes="card" Padding="12,10">
             <WrapPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
               <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,2" VerticalAlignment="Center">
-                <Button Content="← Verso ant." Classes="secondary" Command="{Binding PrevBibleVerseCommand}" />
-                <Button Content="Projetar" Classes="primary" Command="{Binding ProjectBibleCommand}" />
-                <Button Content="Verso próx. →" Classes="secondary" Command="{Binding NextBibleVerseCommand}" />
+                <Button Content="{Binding StagePrevLabel}" Classes="secondary" Command="{Binding StagePrevCommand}" />
+                <Button Content="Projetar" Classes="primary" Command="{Binding ProjectBibleCommand}" IsVisible="{Binding IsSermonMode}" />
+                <Button Content="{Binding StageNextLabel}" Classes="primary" Command="{Binding StageNextCommand}" />
                 <Button Content="{Binding HideTextButtonLabel}"
                         Command="{Binding ToggleHideTextCommand}"
                         Background="{Binding HideTextButtonBg}" BorderBrush="{Binding HideTextButtonBorder}"
                         Foreground="#D97706" FontWeight="SemiBold" />
                 <Border Width="1" Height="18" Background="{DynamicResource BorderSubtle}" Margin="4,0" VerticalAlignment="Center" />
-                <TextBlock Text="Versão:" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" />
-                <ComboBox ItemsSource="{Binding BibleVersions}" SelectedItem="{Binding SelectedBibleVersion}" Width="88" />
+                <CheckBox Content="F9 no Instrumental" IsChecked="{Binding AutoHideInstrumental}" IsVisible="{Binding IsWorshipMode}" FontSize="12" VerticalAlignment="Center" />
                 <CheckBox Content="Auto-avanço F9"
                           IsChecked="{Binding AutoAdvanceBibleReading}"
-                          FontSize="11.5" VerticalAlignment="Center" Margin="4,0,0,0"
-                          ToolTip.Tip="Ao concluir a leitura do versículo, oculta com F9 e prepara o próximo no backstage; revela se o pastor continuar lendo" />
+                          IsVisible="{Binding IsSermonMode}"
+                          FontSize="11.5" VerticalAlignment="Center"
+                          ToolTip.Tip="Ao concluir a leitura do versículo, avança visível e oculta com F9 se o pastor pausar ou mudar de assunto" />
                 <CheckBox Content="Consulta (Bíblia Livre)"
                           IsChecked="{Binding UseConsultationBibleText}"
+                          IsVisible="{Binding IsSermonMode}"
                           FontSize="11.5" VerticalAlignment="Center" Margin="4,0,0,0"
                           ToolTip.Tip="Exibe texto auxiliar da Bíblia Livre (CC BY 3.0 BR) separado do preview fiel da projeção" />
               </StackPanel>
@@ -473,32 +443,53 @@
           </Border>
         </StackPanel>
 
-        <!-- 3. Fita de Transcrição ao Vivo (Whisper + STT) -->
+        <!-- 3. Fita de Modulação de Áudio & Transcrição ao Vivo (100% idêntica em Louvor e Palavra) -->
         <Border Grid.Row="2" Classes="card" Padding="14,12">
-          <StackPanel Spacing="6">
+          <StackPanel Spacing="8">
             <DockPanel>
               <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Ellipse Width="8" Height="8" Fill="{Binding AudioLedColor}" VerticalAlignment="Center" />
                 <TextBlock Text="{Binding EngineStatus}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
-                <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
+                <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="7,2" VerticalAlignment="Center">
                   <TextBlock Text="{Binding LatencyText, StringFormat='STT: {0}'}" FontSize="11" FontWeight="SemiBold" Foreground="#10B981" />
                 </Border>
-                <Border Background="{DynamicResource BadgeBg}" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
-                  <TextBlock Text="{Binding BibleContextText}" FontSize="11" FontWeight="Bold" Foreground="#10B981" />
+                <Border Background="{DynamicResource BadgeBg}" CornerRadius="6" Padding="7,2" VerticalAlignment="Center">
+                  <TextBlock Text="{Binding StageBadgeLabel}" FontSize="11" FontWeight="Bold" Foreground="{Binding ActiveModeBadgeColor}" />
                 </Border>
               </StackPanel>
-              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
-                <TextBlock Text="Áudio" FontSize="11" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" />
-                <ProgressBar Minimum="0" Maximum="100" Value="{Binding VuPercent}" Width="72" Height="6" CornerRadius="3" Foreground="#10B981" VerticalAlignment="Center" />
-              </StackPanel>
+
+              <!-- Cápsula estilizada do medidor de modulação de áudio (VU) -->
+              <Border DockPanel.Dock="Right"
+                      Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1"
+                      CornerRadius="8" Padding="10,4" VerticalAlignment="Center">
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                  <TextBlock Text="ÁUDIO" FontSize="10" FontWeight="Bold" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center" />
+                  <ProgressBar Minimum="0" Maximum="100" Value="{Binding VuPercent}" Width="124" Height="8" CornerRadius="4" VerticalAlignment="Center">
+                    <ProgressBar.Foreground>
+                      <LinearGradientBrush StartPoint="0%,50%" EndPoint="100%,50%">
+                        <GradientStop Offset="0.0" Color="#10B981" />
+                        <GradientStop Offset="0.65" Color="#34D399" />
+                        <GradientStop Offset="1.0" Color="#F59E0B" />
+                      </LinearGradientBrush>
+                    </ProgressBar.Foreground>
+                  </ProgressBar>
+                  <TextBlock Text="{Binding VuPercent, StringFormat='{}{0:0}%'}" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondary}" Width="30" TextAlignment="Right" VerticalAlignment="Center" />
+                </StackPanel>
+              </Border>
             </DockPanel>
-            <TextBlock Text="{Binding TranscriptLine}" FontSize="14.5" FontStyle="Italic" TextWrapping="Wrap" />
-            <TextBlock Text="{Binding BibleStatusMessage}" FontSize="12" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+
+            <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="10,7">
+              <StackPanel Spacing="3">
+                <TextBlock Text="{Binding TranscriptLine}" FontSize="14" FontStyle="Italic" TextWrapping="Wrap" />
+                <TextBlock Text="{Binding StageStatusReason}" FontSize="11.5" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
           </StackPanel>
         </Border>
       </Grid>
     </Grid>
 
-    <!-- ABA 3: SETUP (MENU LATERAL EM 3 SEÇÕES LIMPAS: CONEXÕES | TESTES | RELATÓRIO) -->
+    <!-- ABA 2: SETUP (MENU LATERAL EM 3 SEÇÕES LIMPAS: CONEXÕES | TESTES | RELATÓRIO) -->
     <Grid Grid.Row="1" IsVisible="{Binding IsSetupTab}" Margin="16">
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="240" />
