@@ -503,4 +503,49 @@ public sealed class SlideTrackerTests
         Assert.Equal(0, new SlideTracker(song, new SlideTrackerOptions { EnableAnticipation = true })
             .Update(new TranscriptChunk("rios correm pelo", 10.0)).TargetIndex);
     }
+
+    private static SlideTracker CreateBridgeTracker()
+    {
+        string[] slides = ["minha casa se alegra", "rios correm pelo vale", "abre todas as janelas", "deixa o vento soprar", "sobre aguas mais profundas"];
+        SlideTracker tracker = new(
+            new Song("1", "Teste", "", [.. slides.Select((text, i) => new Slide(i, text))]),
+            new SlideTrackerOptions { EnableAnticipation = true });
+        for (int i = 1; i < slides.Length; i++)
+        {
+            tracker.SetCurrentIndex(i, i * 5.0);
+        }
+
+        return tracker;
+    }
+
+    [Fact]
+    public void RepeatedBlock_ReturnsOnFirstWordsOfRecentlySungSlide() =>
+        Assert.Equal(1, CreateBridgeTracker().Update(new TranscriptChunk("rios correm", 24.0)).TargetIndex);
+
+    [Fact]
+    public void RepeatedBlock_DoesNotReturn_WhenSlideWasSungLongAgo() =>
+        Assert.Equal(4, CreateBridgeTracker().Update(new TranscriptChunk("rios correm", 95.0)).TargetIndex);
+
+    [Fact]
+    public void RepeatedBlock_ConfirmsReturn_WhenSingingAlreadyMovedToTheFollowingSlide()
+    {
+        SlideTracker tracker = CreateBridgeTracker();
+
+        Assert.Equal(AlignmentAction.Hold, tracker.Update(new TranscriptChunk("correm pelo", 24.0)).Action);
+        Assert.Equal(AlignmentAction.Hold, tracker.Update(new TranscriptChunk("xadrez", 25.0)).Action);
+        Assert.Equal(2, tracker.Update(new TranscriptChunk("todas as janelas", 26.0)).TargetIndex);
+    }
+
+    [Fact]
+    public void RepeatedBlock_PrefersCopyAhead_WhenLyricsRepeatTheChorus()
+    {
+        string[] slides = ["rios correm pelo vale", "minha casa se alegra", "deixa o vento soprar", "rios correm pelo vale"];
+        SlideTracker tracker = new(
+            new Song("1", "Teste", "", [.. slides.Select((text, i) => new Slide(i, text))]),
+            new SlideTrackerOptions { EnableAnticipation = true });
+        tracker.SetCurrentIndex(1, 5.0);
+        tracker.SetCurrentIndex(2, 10.0);
+
+        Assert.Equal(3, tracker.Update(new TranscriptChunk("rios correm", 15.0)).TargetIndex);
+    }
 }

@@ -167,9 +167,11 @@ Com a auditoria ligada, cada janela de áudio gera uma linha `WindowTrace` no ND
 
 **Reconhecimento:** a letra carregada não é enviada ao Whisper como dica. Em áudio instrumental ele a recitava como se fosse cantada e levava até 3 s por janela. Repetições impossíveis numa janela de 4 s são descartadas.
 
-**Busca pelo áudio:** as pesquisas usam trechos de 2 e 3 palavras, para que uma palavra mal transcrita não estrague todas. Cada tentativa gera uma linha `SongSearch` com o trecho ouvido, as pesquisas enviadas, as músicas comparadas e o motivo da conclusão. Trechos distorcidos somam indícios (até 5 tentativas), e uma troca de música apaga os anteriores.
+**Busca pelo áudio:** as pesquisas usam trechos de 2 e 3 palavras, para que uma palavra mal transcrita não estrague todas. Cada tentativa gera uma linha `SongSearch` com o trecho ouvido, as pesquisas enviadas, as músicas comparadas e o motivo da conclusão. Trechos distorcidos somam indícios (até 5 tentativas), e uma troca de música apaga os anteriores. "Amém" solto não conta, e um trecho refeito ("pra dizer", "pra dizer então") substitui o anterior em vez de se somar a ele.
 
 **Cooldown:** logo após uma troca automática, retornos e saltos esperam, mas o avanço ao slide seguinte é aceito se o trecho pertencer claramente a ele. O que foi ouvido nesse intervalo é reavaliado em seguida, mesmo sem palavras novas. Depois de uma escolha manual, nada é trocado até o cooldown acabar.
+
+**Blocos repetidos:** para voltar a um slide cantado há menos de 60 s (ponte, refrão), bastam as duas primeiras palavras dele, se forem exclusivas, ou dois indícios em até 5 s, que podem apontar para slides seguidos. Se a letra traz uma cópia do slide mais adiante, o avanço para ela tem preferência.
 
 ---
 

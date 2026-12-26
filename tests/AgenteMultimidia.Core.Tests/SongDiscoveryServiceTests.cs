@@ -101,6 +101,21 @@ public sealed class SongDiscoveryServiceTests
     }
 
     [Fact]
+    public void Observe_DropsFillerAndRestatedWords()
+    {
+        SongDiscoveryService service = new(new FakeLibrary([Aurora]));
+        string?[] results =
+        [
+            service.Observe("nossa casa", "nossa casa", 1.0),
+            service.Observe("Amém.", "Amém.", 2.0),
+            service.Observe("nossa casa canta", "nossa casa canta", 5.0),
+            service.Observe("rios correm pelo vale", "rios correm pelo vale", 9.0)
+        ];
+
+        Assert.Equal("nossa casa canta rios correm pelo vale", results[^1]);
+    }
+
+    [Fact]
     public async Task SongChange_DiscardsCluesAndIgnoresAudioFromPreviousSong()
     {
         SongDiscoveryService service = new(new FakeLibrary(Aurora));

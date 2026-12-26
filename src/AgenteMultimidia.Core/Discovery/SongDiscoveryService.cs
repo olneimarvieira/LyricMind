@@ -49,10 +49,13 @@ public sealed class SongDiscoveryService(ISongLibrary library)
     private const int StrongMatchWords = 8;
     private const int MaxRememberedAttempts = 5;
     private const double AudioWindowSeconds = 4.0;
+    private const int MaxRestatedWords = 4;
+
+    private static readonly HashSet<string> FillerWords = new(StringComparer.Ordinal) { "amem", "obrigado" };
 
     private readonly ISongLibrary _library = library ?? throw new ArgumentNullException(nameof(library));
     private readonly ConcurrentDictionary<string, Song> _songCache = new(StringComparer.Ordinal);
-    private readonly Queue<string> _recentWords = new();
+    private readonly List<string> _recentWords = [];
     private double _lastTimestampSeconds = -1e9;
     private double _nextAttemptSeconds = -1e9;
     private int _newWords;
@@ -60,7 +63,7 @@ public sealed class SongDiscoveryService(ISongLibrary library)
 
     // Indícios dos últimos trechos. `_generation` impede que uma busca iniciada antes da limpeza os grave de volta.
     private readonly object _cluesLock = new();
-    private readonly Queue<(string[] SongIds, double Score)> _clues = new();
+    private readonly Queue<(string[] SongIds, string Title, double Score)> _clues = new();
     private int _generation;
 
     public double AttemptIntervalSeconds { get; set; } = 3.0;
@@ -130,23 +133,25 @@ public sealed class SongDiscoveryService(ISongLibrary library)
         }
     }
 
-    /// <summary>Guarda o trecho e devolve a soma das notas da música que ele aponta.</summary>
-    private double RememberAttempt(int generation, IReadOnlyList<Song> songs, double score = 0.0)
+    /// <summary>Guarda o trecho e diz se os indícios já bastam para a música que ele aponta.</summary>
+    private bool RememberAttempt(int generation, IReadOnlyList<Song> songs, double score = 0.0)
     {
         lock (_cluesLock)
         {
             if (generation != _generation)
             {
-                return 0.0;
+                return false;
             }
 
-            _clues.Enqueue(([.. songs.Select(s => s.Id)], score));
+            // Pelo título, porque a mesma música costuma ter mais de um cadastro e a melhor nota alterna entre eles.
+            string title = songs.Count == 1 ? TextNormalizer.Normalize(songs[0].Title) : string.Empty;
+            _clues.Enqueue(([.. songs.Select(s => s.Id)], title, score));
             while (_clues.Count > MaxRememberedAttempts)
             {
                 _clues.Dequeue();
             }
 
-            return songs.Count == 1 ? _clues.Where(c => c.SongIds.Contains(songs[0].Id)).Sum(c => c.Score) : 0.0;
+            return songs.Count == 1 && _clues.Where(c => c.Title == title).Sum(c => c.Score) >= MinAccumulatedScore;
         }
     }
 
@@ -170,15 +175,7 @@ public sealed class SongDiscoveryService(ISongLibrary library)
         }
 
         _lastTimestampSeconds = timestampSeconds;
-        foreach (string word in SplitWords(deltaText))
-        {
-            _recentWords.Enqueue(word);
-            _newWords++;
-            while (_recentWords.Count > MaxBufferedWords)
-            {
-                _recentWords.Dequeue();
-            }
-        }
+        AddWords(SplitWords(deltaText));
 
         if (_newWords < MinNewWordsPerAttempt || timestampSeconds < _nextAttemptSeconds)
         {
@@ -279,8 +276,7 @@ public sealed class SongDiscoveryService(ISongLibrary library)
                 : $"“{best.Song.Title}” ({best.Score:P0}) não se destaca das outras");
         }
 
-        double accumulated = RememberAttempt(generation, [best.Song], best.Score);
-        if (accumulated >= MinAccumulatedScore)
+        if (RememberAttempt(generation, [best.Song], best.Score))
         {
             return Finish(SongDiscoveryStatus.Found, "confirmada por mais de um trecho", Locate(best), clear: true);
         }
@@ -307,6 +303,34 @@ public sealed class SongDiscoveryService(ISongLibrary library)
                 Queries = queries,
                 Candidates = ranked
             };
+        }
+    }
+
+    // Canto lento chega em pedaços refeitos ("pra dizer", "pra dizerem", "pra dizer então") e com "Amém" inventado
+    // nas pausas. Somados como estão, eles não se parecem com letra nenhuma.
+    private void AddWords(string[] words)
+    {
+        if (words.All(w => FillerWords.Contains(TextNormalizer.Normalize(w))))
+        {
+            return;
+        }
+
+        string first = TextNormalizer.Normalize(words[0]);
+        for (int i = Math.Max(0, _recentWords.Count - MaxRestatedWords); i < _recentWords.Count; i++)
+        {
+            if (TextNormalizer.TokenFuzzySimilarity(TextNormalizer.Normalize(_recentWords[i]), first) >= 0.85)
+            {
+                // O trecho recomeça daqui: a versão nova substitui a anterior.
+                _recentWords.RemoveRange(i, _recentWords.Count - i);
+                break;
+            }
+        }
+
+        _recentWords.AddRange(words);
+        _newWords += words.Length;
+        if (_recentWords.Count > MaxBufferedWords)
+        {
+            _recentWords.RemoveRange(0, _recentWords.Count - MaxBufferedWords);
         }
     }
 
