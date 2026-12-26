@@ -1,7 +1,9 @@
 using AgenteMultimidia.Desktop.ViewModels;
+using AgenteMultimidia.Infrastructure.Audio;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
+using Avalonia.Platform.Storage;
 
 namespace AgenteMultimidia.Desktop.Views;
 
@@ -10,6 +12,30 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+    }
+
+    protected override void OnDataContextChanged(EventArgs e)
+    {
+        base.OnDataContextChanged(e);
+        if (DataContext is MainWindowViewModel vm)
+        {
+            vm.ConfirmAsync = (title, message, action) => new ConfirmDialog(title, message, action).ShowDialog<bool>(this);
+            vm.PickAudioFilesAsync = PickAudioFilesAsync;
+        }
+    }
+
+    private async Task<IReadOnlyList<string>> PickAudioFilesAsync()
+    {
+        IReadOnlyList<IStorageFile> files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Adicionar áudio de teste",
+            AllowMultiple = true,
+            FileTypeFilter =
+            [
+                new FilePickerFileType("Áudio") { Patterns = AudioFileLibrary.SupportedExtensions.Select(e => $"*{e}").ToList() }
+            ]
+        });
+        return files.Select(file => file.TryGetLocalPath()).OfType<string>().ToList();
     }
 
     protected override void OnKeyDown(KeyEventArgs e)

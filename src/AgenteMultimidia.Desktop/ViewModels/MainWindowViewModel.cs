@@ -251,6 +251,7 @@ public sealed class AuditTimelineItemViewModel : ObservableObject
         AuditEventKind.TextVisibility => "F9",
         AuditEventKind.ModeSwitch => "MODO",
         AuditEventKind.ControlState => "CONTROLE",
+        AuditEventKind.SongSearch => "BUSCA",
         _ => Entry.Kind.ToString().ToUpperInvariant()
     };
 
@@ -296,6 +297,7 @@ public sealed class AuditTimelineItemViewModel : ObservableObject
                 : $"{Entry.ActionLabel ?? "Slide"}{(string.IsNullOrWhiteSpace(Entry.SongTitle) ? string.Empty : $" · {Entry.SongTitle}")}",
         AuditEventKind.BibleReference =>
             $"{Entry.BibleReference ?? "Sem ref."}{(string.IsNullOrWhiteSpace(Entry.BibleVersion) ? string.Empty : $" ({Entry.BibleVersion})")} · {Entry.ActionLabel ?? "Palavra"}{(string.IsNullOrWhiteSpace(Entry.VoiceCommand) ? string.Empty : $" · “{Entry.VoiceCommand}”")}",
+        AuditEventKind.SongSearch => $"{Entry.ActionLabel}{(string.IsNullOrWhiteSpace(Entry.SongTitle) ? string.Empty : $" · {Entry.SongTitle}")} · “{Entry.TranscriptFull}”",
         _ => Entry.ActionLabel ?? Entry.Phase
     };
 
@@ -513,6 +515,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
             bibleReadingFallbackProvider: _bibleConsultationProvider,
             transitionMemoryStore: _transitionStore);
         _modeRouter = new ServiceModeRouter(_runner);
+        _songDiscovery = new SongDiscoveryService(_holyrics);
 
         HardwareRecommendation hw = HardwareAdvisor.Evaluate();
         HardwareSummary = hw.Summary;
@@ -532,9 +535,9 @@ public sealed partial class MainWindowViewModel : ObservableObject
             }
         });
         StagePrevCommand = new AsyncRelayCommand(() =>
-            IsSermonMode ? StepBibleVerseAsync(-1) : GoToSlideManualAsync(_currentSlideIndex - 1));
+            IsSermonMode ? StepBibleVerseAsync(-1) : GoToSlideManualAsync(_currentSlideIndex - 1), onError: ReportCommandError);
         StageNextCommand = new AsyncRelayCommand(() =>
-            IsSermonMode ? StepBibleVerseAsync(1) : GoToSlideManualAsync(_currentSlideIndex + 1));
+            IsSermonMode ? StepBibleVerseAsync(1) : GoToSlideManualAsync(_currentSlideIndex + 1), onError: ReportCommandError);
         SelectSetupSectionCommand = new RelayCommand(p =>
         {
             if (p is string s && int.TryParse(s, out int idx))
@@ -542,38 +545,26 @@ public sealed partial class MainWindowViewModel : ObservableObject
                 SelectedSetupSection = idx;
             }
         });
-        ToggleShadowCommand = new RelayCommand(() =>
-        {
-            if (ShadowMode && !IsHolyricsConnected)
-            {
-                const string msg = "Conecte o Holyrics em Setup antes de ativar o modo AO VIVO.";
-                DecisionReason = msg;
-                BibleStatusMessage = msg;
-                SetupMessage = msg;
-                return;
-            }
-
-            ShadowMode = !ShadowMode;
-        });
+        ToggleShadowCommand = new AsyncRelayCommand(ToggleShadowAsync, onError: ReportCommandError);
         TogglePauseCommand = new RelayCommand(TogglePause);
-        ToggleHideTextCommand = new AsyncRelayCommand(ToggleHideTextAsync);
-        PrevSlideCommand = new AsyncRelayCommand(() => GoToSlideManualAsync(_currentSlideIndex - 1));
-        NextSlideCommand = new AsyncRelayCommand(() => GoToSlideManualAsync(_currentSlideIndex + 1));
+        ToggleHideTextCommand = new AsyncRelayCommand(ToggleHideTextAsync, onError: ReportCommandError);
+        PrevSlideCommand = new AsyncRelayCommand(() => GoToSlideManualAsync(_currentSlideIndex - 1), onError: ReportCommandError);
+        NextSlideCommand = new AsyncRelayCommand(() => GoToSlideManualAsync(_currentSlideIndex + 1), onError: ReportCommandError);
         ChorusCommand = new RelayCommand(JumpToChorus);
         SelectSlideCommand = new AsyncRelayCommand(p =>
-            p is SlideItemViewModel item ? GoToSlideManualAsync(item.Slide.Index) : Task.CompletedTask);
+            p is SlideItemViewModel item ? GoToSlideManualAsync(item.Slide.Index) : Task.CompletedTask, onError: ReportCommandError);
 
-        ToggleMicCommand = new AsyncRelayCommand(() => ToggleNativeSessionAsync("mic"), allowConcurrentExecutions: true);
-        ToggleRealServiceCommand = new AsyncRelayCommand(() => ToggleNativeSessionAsync("file"), allowConcurrentExecutions: true);
+        ToggleMicCommand = new AsyncRelayCommand(() => ToggleNativeSessionAsync("mic"), allowConcurrentExecutions: true, onError: ReportCommandError);
+        InitializeReplayCommands();
         RefreshAudioDevicesCommand = new RelayCommand(RefreshAudioDevices);
         RefreshWavFilesCommand = new RelayCommand(RefreshWavFiles);
         LoadSelectedDemoSongCommand = new RelayCommand(LoadSelectedPreset);
         ClearDemoSongCommand = new RelayCommand(ClearLoadedSong);
-        SimulateCommand = new AsyncRelayCommand(RunSimulationAsync, allowConcurrentExecutions: true);
-        SearchHolyricsSongsCommand = new AsyncRelayCommand(SearchHolyricsSongsAsync);
+        SimulateCommand = new AsyncRelayCommand(RunSimulationAsync, allowConcurrentExecutions: true, onError: ReportCommandError);
+        SearchHolyricsSongsCommand = new AsyncRelayCommand(SearchHolyricsSongsAsync, onError: ReportCommandError);
         SelectHolyricsSongCommand = new AsyncRelayCommand(p =>
-            p is HolyricsSongSummary song ? OpenHolyricsSongAsync(song) : Task.CompletedTask);
-        JumpManualBibleCommand = new AsyncRelayCommand(JumpManualBibleAsync);
+            p is HolyricsSongSummary song ? OpenHolyricsSongAsync(song) : Task.CompletedTask, onError: ReportCommandError);
+        JumpManualBibleCommand = new AsyncRelayCommand(JumpManualBibleAsync, onError: ReportCommandError);
         AcceptVersionSuggestionCommand = new RelayCommand(AcceptVersionSuggestion);
         DismissVersionSuggestionCommand = new RelayCommand(DismissVersionSuggestion);
 
@@ -592,8 +583,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
             DecisionReason = "Nova letra aplicada. Se o microfone estiver ativo, clique Parar e Escutar novamente para atualizar o prompt.";
         });
 
-        ParseBibleCommand = new AsyncRelayCommand(ParseBibleInputAsync);
-        TestBibleCommand = new AsyncRelayCommand(TestBibleInputAsync);
+        ParseBibleCommand = new AsyncRelayCommand(ParseBibleInputAsync, onError: ReportCommandError);
+        TestBibleCommand = new AsyncRelayCommand(TestBibleInputAsync, onError: ReportCommandError);
         SelectUsedVerseCommand = new RelayCommand(p =>
         {
             if (p is UsedBibleVerseItem item)
@@ -601,19 +592,20 @@ public sealed partial class MainWindowViewModel : ObservableObject
                 SelectUsedVerse(item);
             }
         });
-        ProjectBibleCommand = new AsyncRelayCommand(ProjectLastBibleAsync);
-        PrevBibleVerseCommand = new AsyncRelayCommand(() => StepBibleVerseAsync(-1));
-        NextBibleVerseCommand = new AsyncRelayCommand(() => StepBibleVerseAsync(1));
-        TestHolyricsCommand = new AsyncRelayCommand(TestHolyricsAsync);
-        SyncHolyricsCommand = new AsyncRelayCommand(() => SyncFromHolyricsAsync(showFeedback: true));
-        SaveSettingsCommand = new AsyncRelayCommand(SaveSettingsAsync);
+        ProjectBibleCommand = new AsyncRelayCommand(ProjectLastBibleAsync, onError: ReportCommandError);
+        PrevBibleVerseCommand = new AsyncRelayCommand(() => StepBibleVerseAsync(-1), onError: ReportCommandError);
+        NextBibleVerseCommand = new AsyncRelayCommand(() => StepBibleVerseAsync(1), onError: ReportCommandError);
+        TestHolyricsCommand = new AsyncRelayCommand(TestHolyricsAsync, onError: ReportCommandError);
+        SyncHolyricsCommand = new AsyncRelayCommand(() => SyncFromHolyricsAsync(showFeedback: true), onError: ReportCommandError);
+        SaveSettingsCommand = new AsyncRelayCommand(SaveSettingsAsync, onError: ReportCommandError);
         ToggleSystemThemeCommand = new RelayCommand(ToggleSystemTheme);
-        StartNewEventCommand = new AsyncRelayCommand(StartNewEventAsync);
-        RefreshAuditReportCommand = new AsyncRelayCommand(RefreshAuditEventsAsync);
-        DeleteSelectedEventCommand = new AsyncRelayCommand(DeleteSelectedEventAsync);
-        ApplyAuditLogDirectoryCommand = new AsyncRelayCommand(ApplyAuditLogDirectoryAsync);
-        ClearCurrentSongLearningCommand = new AsyncRelayCommand(ClearCurrentSongLearningAsync);
-        ClearAllLearningCommand = new AsyncRelayCommand(ClearAllLearningAsync);
+        StartNewEventCommand = new AsyncRelayCommand(StartNewEventAsync, onError: ReportCommandError);
+        RefreshAuditReportCommand = new AsyncRelayCommand(RefreshAuditEventsAsync, onError: ReportCommandError);
+        DeleteSelectedEventCommand = new AsyncRelayCommand(DeleteSelectedEventAsync, onError: ReportCommandError);
+        DeleteAllEventsCommand = new AsyncRelayCommand(DeleteAllEventsAsync, onError: ReportCommandError);
+        ApplyAuditLogDirectoryCommand = new AsyncRelayCommand(ApplyAuditLogDirectoryAsync, onError: ReportCommandError);
+        ClearCurrentSongLearningCommand = new AsyncRelayCommand(ClearCurrentSongLearningAsync, onError: ReportCommandError);
+        ClearAllLearningCommand = new AsyncRelayCommand(ClearAllLearningAsync, onError: ReportCommandError);
 
         if (Application.Current is not null)
         {
@@ -646,6 +638,15 @@ public sealed partial class MainWindowViewModel : ObservableObject
     ];
 
     public string HardwareSummary { get; }
+
+    /// <summary>
+    /// Pergunta ao operador antes de uma ação irreversível (título, mensagem, texto do botão).
+    /// A janela fornece a implementação; sem ela, nada é apagado.
+    /// </summary>
+    public Func<string, string, string, Task<bool>>? ConfirmAsync { get; set; }
+
+    private Task<bool> ConfirmDestructiveAsync(string title, string message, string actionLabel) =>
+        ConfirmAsync?.Invoke(title, message, actionLabel) ?? Task.FromResult(false);
 
     public int SelectedTabIndex
     {
@@ -1012,24 +1013,20 @@ public sealed partial class MainWindowViewModel : ObservableObject
     public bool IsRealServiceActive => _activeBridgeMode == "file";
     public string MicButtonText => IsMicActive ? "■ Parar Áudio" : "● Ativar Áudio";
     public string AudioButtonToolTip => $"Entrada configurada: {SelectedAudioSource}. Clique para ativar ou parar a captura de áudio.";
-    public string RealServiceButtonText => IsRealServiceActive ? "■ Parar Replay" : "▶ Replay WAV";
     public string MicButtonBg => IsMicActive ? "#2BEF4444" : "#1F3B82F6";
-    public string RealServiceButtonBg => IsRealServiceActive ? "#2BEF4444" : "#1F10B981";
     public string MicButtonBorder => IsMicActive ? "#EF4444" : "#3B82F6";
     public string AudioLedColor => IsMicActive ? "#10B981" : "#64748B";
-    public string RealServiceButtonBorder => IsRealServiceActive ? "#EF4444" : "#10B981";
 
     public string SongTitle { get => _songTitle; private set => SetField(ref _songTitle, value); }
     public bool HasLoadedSong => Slides.Count > 0;
     public bool IsHolyricsConnected => _isHolyricsConnected;
     public string EmptyWorshipStateText => _isHolyricsConnected
-        ? "Holyrics conectado · abra uma música no Holyrics para carregar automaticamente."
+        ? "Holyrics conectado · abra uma música no Holyrics ou ative o áudio para identificá-la pelo canto."
         : "Holyrics não conectado · configure IP e token em Setup → Conexões & Áudio.";
     public string CurrentSlideText => Slides.Count > 0 ? Slides[_currentSlideIndex].Text : string.Empty;
     public string CurrentSlideMeta => Slides.Count > 0 ? $"{Slides[_currentSlideIndex].Header} ({_currentSlideIndex + 1}/{Slides.Count})" : string.Empty;
     public string NextSlideText => Slides.Count > 1 ? Slides[(_currentSlideIndex + 1) % Slides.Count].Text : string.Empty;
     public string NextSlideMeta => Slides.Count > 1 ? $"{Slides[(_currentSlideIndex + 1) % Slides.Count].Header} ({((_currentSlideIndex + 1) % Slides.Count) + 1}/{Slides.Count})" : string.Empty;
-    public WavFileOption? SelectedWavFile { get => _selectedWavFile; set => SetField(ref _selectedWavFile, value); }
     public string WorshipSearchQuery { get => _worshipSearchQuery; set => SetField(ref _worshipSearchQuery, value ?? string.Empty); }
     public string WorshipSearchStatus { get => _worshipSearchStatus; private set => SetField(ref _worshipSearchStatus, value); }
     public bool HasWorshipSearchResults => HolyricsSearchResults.Count > 0;
@@ -1304,7 +1301,6 @@ public sealed partial class MainWindowViewModel : ObservableObject
     public ICommand ChorusCommand { get; }
     public ICommand SelectSlideCommand { get; }
     public ICommand ToggleMicCommand { get; }
-    public ICommand ToggleRealServiceCommand { get; }
     public ICommand RefreshAudioDevicesCommand { get; }
     public ICommand RefreshWavFilesCommand { get; }
     public ICommand LoadSelectedDemoSongCommand { get; }
@@ -1331,6 +1327,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
     public ICommand StartNewEventCommand { get; }
     public ICommand RefreshAuditReportCommand { get; }
     public ICommand DeleteSelectedEventCommand { get; }
+    public ICommand DeleteAllEventsCommand { get; }
     public ICommand ApplyAuditLogDirectoryCommand { get; }
     public ICommand ClearCurrentSongLearningCommand { get; }
     public ICommand ClearAllLearningCommand { get; }
@@ -1348,7 +1345,8 @@ public sealed partial class MainWindowViewModel : ObservableObject
         _simCts?.Dispose();
         _holyricsSyncGate.Dispose();
         _biblePreviewService.Dispose();
-        _ = _whisperSession.DisposeAsync();
+        // Limite de segurança: a janela nunca fica presa se o motor não responder.
+        _whisperSession.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(8));
         _httpClient.Dispose();
     }
 
@@ -1390,7 +1388,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
         _activeRawLyrics = rawLyrics;
         Song song = new(Guid.NewGuid().ToString("N")[..8], title, "", formatted);
         _runner.IsOfflineTestSession = _isDemoSongLoaded;
-        _runner.LoadSong(song);
+        _runner.LoadSong(song, remoteIndexesReliable: false);
         if (!_isDemoSongLoaded)
         {
             _ = _runner.LoadLearnedTransitionPriorsAsync();
@@ -1459,6 +1457,83 @@ public sealed partial class MainWindowViewModel : ObservableObject
             DecisionReason = "Kill-switch ativo: nenhum comando é enviado ao Holyrics.";
             _ = _auditRecorder.RecordControlStateAsync("Pause:On", ShadowMode, _modeRouter.CurrentPhase.ToString(), "Kill-switch ativado");
         }
+    }
+
+    /// <summary>
+    /// Alterna SHADOW / AO VIVO. Ao entrar AO VIVO, troca o estado simulado pelo que o Holyrics realmente exibe.
+    /// </summary>
+    private async Task ToggleShadowAsync()
+    {
+        if (!ShadowMode)
+        {
+            ShadowMode = true;
+            return;
+        }
+
+        if (!IsHolyricsConnected)
+        {
+            ShowStatusEverywhere("Conecte o Holyrics em Setup antes de ativar o modo AO VIVO.");
+            return;
+        }
+
+        await DiscardShadowOnlySongAsync();
+        try
+        {
+            await _runner.EnterLiveModeAsync();
+        }
+        catch (HttpRequestException ex)
+        {
+            ShowStatusEverywhere($"Continua em SHADOW: não foi possível ler o estado do Holyrics. {SanitizeForUi(ex.Message)}");
+            return;
+        }
+
+        ShadowMode = false;
+        if (ShadowMode)
+        {
+            // A conexão caiu durante a leitura: o controlador volta a acompanhar o que a tela mostra.
+            _holyrics.ShadowMode = true;
+            return;
+        }
+
+        IsTextHidden = _runner.IsTextHidden;
+        RaiseBibleStagedPropertiesChanged();
+        if (_runner.Tracker is { } tracker && Slides.Count > 0)
+        {
+            UpdateCurrentSlide(tracker.CurrentIndex);
+        }
+
+        DecisionLabel = IsTextHidden ? "F9 OCULTO" : "AO VIVO";
+        DecisionReason = _runner.IsTextHiddenKnown
+            ? "AO VIVO: posição e F9 lidos do Holyrics."
+            : "AO VIVO, mas sem ler o F9: libere a permissão GetF9 no token e confira se o texto está visível.";
+    }
+
+    private void ShowStatusEverywhere(string message)
+    {
+        DecisionReason = message;
+        BibleStatusMessage = message;
+        SetupMessage = message;
+    }
+
+    /// <summary>
+    /// Destino das falhas que nenhum comando tratou: aparecem na tela e ficam no log do evento.
+    /// </summary>
+    private void ReportCommandError(Exception exception) => ReportUnexpectedError(exception, AuditEventOrigin.Manual);
+
+    private void ReportUnexpectedError(Exception exception, AuditEventOrigin origin, double? sessionSeconds = null)
+    {
+        string safe = SanitizeForUi(exception.Message);
+        DecisionLabel = "ERRO";
+        ShowStatusEverywhere($"Erro inesperado: {safe}");
+        _ = _auditRecorder.RecordFailureAsync(
+            null,
+            AuditEventKind.ControlState,
+            origin,
+            _modeRouter.CurrentPhase.ToString(),
+            ShadowMode,
+            exception.GetType().Name,
+            safe,
+            sessionSeconds);
     }
 
     private async Task ToggleHideTextAsync()

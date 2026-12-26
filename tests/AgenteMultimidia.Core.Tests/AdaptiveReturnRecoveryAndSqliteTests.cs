@@ -244,7 +244,12 @@ public sealed class AdaptiveReturnRecoveryAndSqliteTests
         string defaultDir = store.StorageDirectory;
 
         store.SetStorageDirectory(customDir);
-        Assert.Equal(Path.GetFullPath(customDir), store.StorageDirectory);
+        string expected = Path.Combine(Path.GetFullPath(customDir), JsonlEventAuditStore.CustomDirectoryName);
+        Assert.Equal(expected, store.StorageDirectory);
+
+        // Escolher a própria subpasta não cria outra dentro dela.
+        store.SetStorageDirectory(expected);
+        Assert.Equal(expected, store.StorageDirectory);
 
         store.SetStorageDirectory(string.Empty);
         Assert.Equal(defaultDir, store.StorageDirectory);

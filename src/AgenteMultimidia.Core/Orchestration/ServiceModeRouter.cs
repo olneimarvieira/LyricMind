@@ -258,6 +258,21 @@ public sealed partial class ServiceModeRouter
         }
     }
 
+    /// <summary>
+    /// Registra que uma música acabou de ser aberta no Holyrics, sem esperar o próximo polling confirmar.
+    /// </summary>
+    public void MarkSongOpenedLive(string holyricsSongId)
+    {
+        lock (_stateLock)
+        {
+            _remotePresentationIsBible = false;
+            _lastRemoteType = "SONG";
+            _lastRemoteKey = holyricsSongId;
+            _lastSeenBibleKey = null;
+            Interlocked.Increment(ref _remoteEpoch);
+        }
+    }
+
     public void MarkManualBibleProjectedLive(BibleReference? reference = null)
     {
         lock (_stateLock)
@@ -275,12 +290,30 @@ public sealed partial class ServiceModeRouter
         }
     }
 
+    /// <summary>
+    /// Janela de louvor sem palavras novas. Com um versículo no telão, nenhuma troca de slide da música é enviada.
+    /// </summary>
+    public Task<AlignmentDecision?> ProcessWorshipSilenceAsync(
+        double timestampSeconds,
+        WindowTrace? trace = null,
+        CancellationToken cancellationToken = default)
+    {
+        bool remoteIsBible;
+        lock (_stateLock)
+        {
+            remoteIsBible = _remotePresentationIsBible;
+        }
+
+        return _runner.OnSilenceTickAsync(timestampSeconds, trace, applyHeldWords: !remoteIsBible, cancellationToken);
+    }
+
     public async Task<ServiceModeRouteResult> ProcessTranscriptAsync(
         string fullText,
         string deltaText,
         double timestampSeconds,
         string bibleVersion,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        WindowTrace? trace = null)
     {
         await _routeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -720,7 +753,7 @@ public sealed partial class ServiceModeRouter
                         _runner.Tracker.ResetWindow();
                         _runner.Tracker.SetCurrentIndex(targetSlide, timestampSeconds);
                         AlignmentDecision? decision = await _runner
-                            .OnTranscriptAsync(new TranscriptChunk(primaryDelta, timestampSeconds), cancellationToken)
+                            .OnTranscriptAsync(new TranscriptChunk(primaryDelta, timestampSeconds, Trace: trace), cancellationToken)
                             .ConfigureAwait(false);
 
                         return new ServiceModeRouteResult(
@@ -802,6 +835,11 @@ public sealed partial class ServiceModeRouter
             if (remoteIsBible)
             {
                 AlignmentDecision? localDecision = _runner.Tracker?.Update(new TranscriptChunk(primaryDelta, timestampSeconds));
+                if (localDecision is not null)
+                {
+                    trace?.MarkDecision(localDecision);
+                }
+
                 return new ServiceModeRouteResult(
                     TargetPhase: CurrentPhase,
                     ModeChanged: false,
@@ -811,7 +849,7 @@ public sealed partial class ServiceModeRouter
             }
 
             AlignmentDecision? worshipDecision = await _runner
-                .OnTranscriptAsync(new TranscriptChunk(primaryDelta, timestampSeconds), cancellationToken)
+                .OnTranscriptAsync(new TranscriptChunk(primaryDelta, timestampSeconds, Trace: trace), cancellationToken)
                 .ConfigureAwait(false);
 
             return new ServiceModeRouteResult(

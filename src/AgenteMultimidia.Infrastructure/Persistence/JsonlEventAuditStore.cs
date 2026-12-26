@@ -16,6 +16,12 @@ namespace AgenteMultimidia.Infrastructure.Persistence;
 /// </summary>
 public sealed partial class JsonlEventAuditStore : IEventAuditStore
 {
+    /// <summary>
+    /// Subpasta exclusiva criada dentro da pasta escolhida pelo usuário, para que retenção e limpeza
+    /// nunca alcancem arquivos de outros programas.
+    /// </summary>
+    public const string CustomDirectoryName = "LyricMind-Logs";
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         Converters = { new JsonStringEnumConverter() },
@@ -42,6 +48,9 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
 
     private sealed record CachedEventSummary(long Length, DateTime LastWriteUtc, EventLogSummary? Summary);
 
+    // Linhas lidas para decidir se um arquivo é do LyricMind (evita varrer arquivos grandes de outros programas).
+    private const int OwnershipProbeLines = 50;
+
     private readonly SemaphoreSlim _ioGate = new(1, 1);
     private readonly Func<DateTimeOffset> _clock;
     private readonly Dictionary<string, CachedEventSummary> _summaryCache = new(StringComparer.Ordinal);
@@ -61,13 +70,14 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
 
     /// <summary>
     /// Permite alterar a pasta local onde os arquivos NDJSON de auditoria são salvos.
+    /// Os arquivos ficam sempre na subpasta <see cref="CustomDirectoryName"/> da pasta escolhida.
     /// Quando vazio/nulo, restaura o diretório padrão (<c>%AppData%/LyricMind/logs/events</c>).
     /// </summary>
     public void SetStorageDirectory(string? customDirectory)
     {
         string target = string.IsNullOrWhiteSpace(customDirectory)
             ? _defaultStorageDirectory
-            : Path.GetFullPath(customDirectory.Trim());
+            : ResolveCustomDirectory(customDirectory);
 
         _ioGate.Wait();
         try
@@ -77,6 +87,62 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
                 StorageDirectory = target;
                 _summaryCache.Clear();
             }
+        }
+        finally
+        {
+            _ioGate.Release();
+        }
+    }
+
+    private static string ResolveCustomDirectory(string customDirectory)
+    {
+        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(customDirectory.Trim()));
+        return string.Equals(Path.GetFileName(root), CustomDirectoryName, StringComparison.OrdinalIgnoreCase)
+            ? root
+            : Path.Combine(root, CustomDirectoryName);
+    }
+
+    /// <summary>
+    /// Move para a subpasta exclusiva os logs que versões anteriores gravavam direto na pasta escolhida.
+    /// Só move arquivos reconhecidos como do LyricMind e nunca sobrescreve um arquivo existente.
+    /// </summary>
+    public async Task<int> MigrateLegacyLogsAsync(CancellationToken cancellationToken = default)
+    {
+        await _ioGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            string? parent = Path.GetDirectoryName(StorageDirectory);
+            if (!string.Equals(Path.GetFileName(StorageDirectory), CustomDirectoryName, StringComparison.OrdinalIgnoreCase)
+                || parent is null
+                || !Directory.Exists(parent))
+            {
+                return 0;
+            }
+
+            int moved = 0;
+            foreach (string source in Directory.EnumerateFiles(parent, "*.jsonl").ToList())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string eventId = Path.GetFileNameWithoutExtension(source);
+                string target = Path.Combine(StorageDirectory, Path.GetFileName(source));
+                if (File.Exists(target) || !await IsOwnLogAsync(source, cancellationToken).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
+                JsonSettingsStore.EnsurePrivateDirectory(StorageDirectory);
+                File.Move(source, target);
+                moved++;
+
+                string sourceEval = Path.Combine(parent, $"{eventId}.eval.json");
+                string targetEval = GetEvaluationPath(eventId);
+                if (File.Exists(sourceEval) && !File.Exists(targetEval))
+                {
+                    File.Move(sourceEval, targetEval);
+                }
+            }
+
+            return moved;
         }
         finally
         {
@@ -128,7 +194,7 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
         await _ioGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            JsonSettingsStore.EnsureRestrictiveDirectory(StorageDirectory);
+            JsonSettingsStore.EnsurePrivateDirectory(StorageDirectory);
             string path = GetEventLogPath(safeEventId);
             string line = JsonSerializer.Serialize(sanitized, JsonOptions) + Environment.NewLine;
             await File.AppendAllTextAsync(path, line, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
@@ -226,9 +292,12 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
         await _ioGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            JsonSettingsStore.EnsureRestrictiveDirectory(StorageDirectory);
+            JsonSettingsStore.EnsurePrivateDirectory(StorageDirectory);
             string evalPath = GetEvaluationPath(safeEventId);
-            Dictionary<string, AuditEntryEvaluation> evals = await ReadEvaluationsUnsafeAsync(evalPath, cancellationToken).ConfigureAwait(false);
+            Dictionary<string, AuditEntryEvaluation> evals = await ReadEvaluationsUnsafeAsync(
+                evalPath,
+                cancellationToken,
+                preserveCorrupted: true).ConfigureAwait(false);
 
             if (sanitized.Verdict == AuditVerdict.Unreviewed)
             {
@@ -240,11 +309,9 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
             }
 
             string json = JsonSerializer.Serialize(evals.Values.OrderBy(e => e.EvaluatedAtUtc).ToList(), EvalJsonOptions);
-            await File.WriteAllTextAsync(evalPath, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
-            if (!OperatingSystem.IsWindows())
-            {
-                JsonSettingsStore.TryApplyUnixOwnerReadWrite(evalPath);
-            }
+            await JsonSettingsStore.WriteAtomicallyAsync(
+                evalPath,
+                stream => stream.WriteAsync(Encoding.UTF8.GetBytes(json), cancellationToken).AsTask()).ConfigureAwait(false);
         }
         finally
         {
@@ -272,11 +339,8 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
                 string eventId = Path.GetFileNameWithoutExtension(file);
                 EventLogSummary? summary = await GetOrComputeSummaryUnsafeAsync(file, cancellationToken).ConfigureAwait(false);
 
-                DateTimeOffset lastActivity = summary is not null
-                    ? summary.LastEntryUtc
-                    : new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero);
-
-                if (lastActivity < cutoff)
+                // Sem nenhum registro do LyricMind, o arquivo pode ser de outro programa: nunca apaga.
+                if (summary is not null && summary.LastEntryUtc < cutoff)
                 {
                     File.Delete(file);
                     _summaryCache.Remove(file);
@@ -323,6 +387,45 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
         }
     }
 
+    public async Task<int> DeleteAllEventsAsync(CancellationToken cancellationToken = default)
+    {
+        await _ioGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!Directory.Exists(StorageDirectory))
+            {
+                _summaryCache.Clear();
+                return 0;
+            }
+
+            int deleted = 0;
+            foreach (string file in Directory.EnumerateFiles(StorageDirectory, "*.jsonl").ToList())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!await IsOwnLogAsync(file, cancellationToken).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
+                File.Delete(file);
+                deleted++;
+
+                string evalFile = GetEvaluationPath(Path.GetFileNameWithoutExtension(file));
+                if (File.Exists(evalFile))
+                {
+                    File.Delete(evalFile);
+                }
+            }
+
+            _summaryCache.Clear();
+            return deleted;
+        }
+        finally
+        {
+            _ioGate.Release();
+        }
+    }
+
     private string GetEventLogPath(string safeEventId) =>
         EnsureWithinStorageDirectory(Path.Combine(StorageDirectory, $"{safeEventId}.jsonl"));
 
@@ -354,6 +457,53 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
         return string.IsNullOrWhiteSpace(safe) ? "evento" : safe;
     }
 
+    /// <summary>
+    /// Interpreta uma linha como registro do LyricMind; devolve <c>null</c> se estiver corrompida ou for de outro programa.
+    /// </summary>
+    private static AuditLogEntry? TryParseEntry(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return null;
+        }
+
+        try
+        {
+            AuditLogEntry? entry = JsonSerializer.Deserialize<AuditLogEntry>(line, JsonOptions);
+            return entry is not null && IsOwnEntry(entry) ? entry : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsOwnEntry(AuditLogEntry entry) =>
+        !string.IsNullOrWhiteSpace(entry.EntryId)
+        && !string.IsNullOrWhiteSpace(entry.EventId)
+        && !string.IsNullOrWhiteSpace(entry.SessionId)
+        && entry.TimestampUtc != default;
+
+    private static async Task<bool> IsOwnLogAsync(string filePath, CancellationToken cancellationToken)
+    {
+        using StreamReader reader = new(filePath, Encoding.UTF8);
+        for (int i = 0; i < OwnershipProbeLines; i++)
+        {
+            string? line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            if (line is null)
+            {
+                return false;
+            }
+
+            if (TryParseEntry(line) is not null)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private async Task<EventLogSummary?> GetOrComputeSummaryUnsafeAsync(
         string filePath,
         CancellationToken cancellationToken)
@@ -383,7 +533,7 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
             DateTimeOffset first = entries.Min(e => e.TimestampUtc);
             DateTimeOffset last = entries.Max(e => e.TimestampUtc);
             int sessions = entries.Select(e => e.SessionId).Distinct(StringComparer.Ordinal).Count();
-            summary = new EventLogSummary(eventId, string.IsNullOrWhiteSpace(name) ? eventId : name, first, last, entries.Count, sessions);
+            summary = new EventLogSummary(eventId, string.IsNullOrWhiteSpace(name) ? eventId : name, first, last, entries.Count(e => e.Kind != AuditEventKind.WindowTrace), sessions);
         }
 
         _summaryCache[filePath] = new CachedEventSummary(length, lastWrite, summary);
@@ -406,19 +556,11 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
                 continue;
             }
 
-            try
+            if (TryParseEntry(line) is { } entry)
             {
-                AuditLogEntry? entry = JsonSerializer.Deserialize<AuditLogEntry>(line, JsonOptions);
-                if (entry is not null && !string.IsNullOrWhiteSpace(entry.EntryId))
-                {
-                    entries.Add(entry);
-                }
-                else
-                {
-                    skipped++;
-                }
+                entries.Add(entry);
             }
-            catch (JsonException)
+            else
             {
                 skipped++;
             }
@@ -429,7 +571,8 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
 
     private static async Task<Dictionary<string, AuditEntryEvaluation>> ReadEvaluationsUnsafeAsync(
         string evalPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool preserveCorrupted = false)
     {
         Dictionary<string, AuditEntryEvaluation> result = new(StringComparer.Ordinal);
         if (!File.Exists(evalPath))
@@ -452,9 +595,17 @@ public sealed partial class JsonlEventAuditStore : IEventAuditStore
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or JsonException)
+        catch (JsonException)
         {
-            // Arquivo de avaliações corrompido: mantém dicionário vazio sem derrubar o relatório.
+            // Avaliações corrompidas não derrubam o relatório; antes de regravar, guarda o original.
+            if (preserveCorrupted)
+            {
+                File.Move(evalPath, $"{evalPath}.corrompido-{DateTime.UtcNow:yyyyMMddHHmmss}", overwrite: true);
+            }
+        }
+        catch (IOException) when (!preserveCorrupted)
+        {
+            // Leitura indisponível: o relatório continua sem avaliações.
         }
 
         return result;

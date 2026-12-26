@@ -28,50 +28,16 @@ public sealed partial class MainWindowViewModel
             : AudioSources[0];
     }
 
-    private void RefreshWavFiles()
-    {
-        string? previousPath = _selectedWavFile?.FullPath;
-        AvailableWavFiles.Clear();
-
-        IReadOnlyList<string> files = NativeWhisperSession.DiscoverLocalWavFiles();
-        foreach (string fullPath in files)
-        {
-            string name = Path.GetFileName(fullPath);
-            string sizeLabel = string.Empty;
-            try
-            {
-                long length = new FileInfo(fullPath).Length;
-                double mb = length / (1024.0 * 1024.0);
-                sizeLabel = mb >= 1.0 ? $" ({mb:0.0} MB)" : $" ({length / 1024.0:0} KB)";
-            }
-            catch
-            {
-                // Ignora erro de tamanho.
-            }
-
-            AvailableWavFiles.Add(new WavFileOption(fullPath, $"{name}{sizeLabel}"));
-        }
-
-        SelectedWavFile = AvailableWavFiles.FirstOrDefault(w => string.Equals(w.FullPath, previousPath, StringComparison.OrdinalIgnoreCase))
-            ?? AvailableWavFiles.FirstOrDefault();
-
-        TestLabStatusMessage = AvailableWavFiles.Count > 0
-            ? $"{AvailableWavFiles.Count} arquivo(s) WAV pronto(s) em data/audio/."
-            : "Nenhum arquivo .wav encontrado em data/audio/. Adicione um WAV 16 kHz mono e clique em ↻.";
-    }
-
     private void SetBridgeMode(string mode)
     {
         _activeBridgeMode = mode;
         RaisePropertyChanged(nameof(IsMicActive));
         RaisePropertyChanged(nameof(IsRealServiceActive));
         RaisePropertyChanged(nameof(MicButtonText));
-        RaisePropertyChanged(nameof(RealServiceButtonText));
         RaisePropertyChanged(nameof(MicButtonBg));
-        RaisePropertyChanged(nameof(RealServiceButtonBg));
         RaisePropertyChanged(nameof(MicButtonBorder));
         RaisePropertyChanged(nameof(AudioLedColor));
-        RaisePropertyChanged(nameof(RealServiceButtonBorder));
+        RaiseReplayStateChanged();
     }
 
     private void StopAudioSession()
@@ -89,7 +55,9 @@ public sealed partial class MainWindowViewModel
             _audioCts?.Dispose();
             _audioCts = null;
             VuPercent = 0;
+            DetachReplay();
             SetBridgeMode(string.Empty);
+            SetDiscoveryStatus(string.Empty);
         }
     }
 
@@ -117,6 +85,10 @@ public sealed partial class MainWindowViewModel
         }
 
         string? selectedWavPath = SelectedWavFile?.FullPath;
+        _songDiscovery.Reset();
+        _isSongDiscoveryAllowedInSession = true;
+        ClearSongSuggestions();
+        SetDiscoveryStatus(string.Empty);
         if (mode == "file")
         {
             // Testes offline no Laboratório sempre rodam em SHADOW MODE para nunca enviar slides
@@ -131,7 +103,10 @@ public sealed partial class MainWindowViewModel
                 : NativeWhisperSession.DiscoverLocalWavFiles().FirstOrDefault();
 
             bool isDemoWav = resolvedWav is not null
-                && string.Equals(Path.GetFileName(resolvedWav), "sample.wav", StringComparison.OrdinalIgnoreCase);
+                && string.Equals(Path.GetFileName(resolvedWav), BundledSampleName, StringComparison.OrdinalIgnoreCase);
+
+            // A música do áudio de demonstração não existe no Holyrics.
+            _isSongDiscoveryAllowedInSession = !isDemoWav;
 
             if (isDemoWav || Slides.Count == 0)
             {
@@ -158,7 +133,7 @@ public sealed partial class MainWindowViewModel
             $"SessionStart:{mode}",
             ShadowMode,
             _modeRouter.CurrentPhase.ToString(),
-            mode == "file" ? "Sessão Replay WAV iniciada" : "Sessão Microfone iniciada");
+            mode == "file" ? "Sessão de áudio de teste iniciada" : "Sessão Microfone iniciada");
 
         CancellationTokenSource cts = new();
         _audioCts = cts;
@@ -171,13 +146,13 @@ public sealed partial class MainWindowViewModel
         TranscriptLine = "“Preparando áudio...”";
         if (mode == "file")
         {
-            TestLabStatusMessage = "Iniciando Replay WAV com Whisper.net...";
+            TestLabStatusMessage = "Preparando o áudio de teste...";
         }
 
         string? preferredDevice = !string.IsNullOrWhiteSpace(MicDeviceFilter)
             ? MicDeviceFilter.Trim()
             : SelectedAudioSource;
-        string wavPrompt = $"{_activeRawLyrics} {BiblePrompt}";
+        string? wavPrompt = BuildPrompt();
 
         await Task.Run(async () =>
         {
@@ -192,24 +167,21 @@ public sealed partial class MainWindowViewModel
                     if (wavPath is null)
                     {
                         Dispatcher.UIThread.Post(() => HandleNativeEvent(
-                            new NativeWhisperEvent("error", "Nenhum arquivo .wav encontrado em data/audio/. Salve um WAV 16 kHz mono nessa pasta ou defina LYRICMIND_SAMPLE_WAV."),
+                            new NativeWhisperEvent("error", "Nenhum áudio de teste. Clique em “Adicionar áudio” para escolher um arquivo."),
                             cts));
                         return;
                     }
 
-                    double startSec = double.TryParse(
-                        Environment.GetEnvironmentVariable("LYRICMIND_SAMPLE_START_SEC"),
-                        CultureInfo.InvariantCulture,
-                        out double parsedStart) ? parsedStart : 0.0;
-                    double durationSec = double.TryParse(
-                        Environment.GetEnvironmentVariable("LYRICMIND_SAMPLE_DURATION_SEC"),
-                        CultureInfo.InvariantCulture,
-                        out double parsedDur) ? parsedDur : 0.0;
+                    float[] samples = await AudioFileLibrary.LoadAsync(wavPath, ct).ConfigureAwait(false);
+                    AudioReplay? replay = await Dispatcher.UIThread.InvokeAsync(() =>
+                        ReferenceEquals(_audioCts, cts) ? AttachReplay(samples) : null, DispatcherPriority.Normal, ct);
+                    if (replay is null)
+                    {
+                        return;
+                    }
 
-                    await _whisperSession.RunWavFileAsync(
-                        wavPath,
-                        startSeconds: startSec,
-                        durationSeconds: durationSec,
+                    await _whisperSession.RunReplayAsync(
+                        replay,
                         promptText: wavPrompt,
                         onEvent: ev => Dispatcher.UIThread.Post(() => _ = HandleNativeEventAsync(ev, cts)),
                         cancellationToken: ct).ConfigureAwait(false);
@@ -218,7 +190,7 @@ public sealed partial class MainWindowViewModel
                 {
                     await _whisperSession.RunMicrophoneAsync(
                         preferredDeviceName: preferredDevice,
-                        promptProvider: BuildAdaptivePrompt,
+                        promptProvider: BuildPrompt,
                         onEvent: ev => Dispatcher.UIThread.Post(() => _ = HandleNativeEventAsync(ev, cts)),
                         cancellationToken: ct).ConfigureAwait(false);
                 }
@@ -258,6 +230,51 @@ public sealed partial class MainWindowViewModel
             return;
         }
 
+        string correlationId = EventAuditRecorder.NewCorrelationId();
+        try
+        {
+            await ProcessNativeEventAsync(ev, correlationId);
+        }
+        catch (OperationCanceledException)
+        {
+            // Sessão encerrada durante o processamento.
+        }
+        catch (Exception ex)
+        {
+            ReportUnexpectedError(ex, AuditEventOrigin.Automatic, ev.TimestampSeconds);
+        }
+        finally
+        {
+            RecordWindowTrace(ev, correlationId);
+        }
+    }
+
+    private void RecordWindowTrace(NativeWhisperEvent ev, string correlationId)
+    {
+        if (ev.Trace is not { } trace)
+        {
+            return;
+        }
+
+        string input = ev.Type == "chunk" ? "texto"
+            : trace.AsrReturnedAt is null ? "silencio"
+            : string.IsNullOrWhiteSpace(ev.FullText) ? "sem_texto"
+            : "repetido";
+        _ = _auditRecorder.RecordWindowTraceAsync(
+            correlationId,
+            trace,
+            input,
+            _modeRouter.CurrentPhase.ToString(),
+            ev.TimestampSeconds,
+            ev.WindowSeconds,
+            ev.LatencyMs,
+            input == "repetido" ? ev.FullText : null,
+            HasLoadedSong ? SongTitle : null,
+            ShadowMode);
+    }
+
+    private async Task ProcessNativeEventAsync(NativeWhisperEvent ev, string correlationId)
+    {
         switch (ev.Type)
         {
             case "vu":
@@ -269,6 +286,7 @@ public sealed partial class MainWindowViewModel
                 if (ev.Message is not null && ev.Message.StartsWith("Escutando", StringComparison.OrdinalIgnoreCase))
                 {
                     DecisionLabel = "OUVINDO";
+                    SetDiscoveryStatus(CanDiscoverSong ? DiscoveryListeningStatus : DescribeDiscoveryBlock());
                     TranscriptLine = IsSermonMode
                         ? "“Ouvindo — fale uma referência (ex.: Romanos 6:10)...”"
                         : "“Ouvindo — cante ou fale um trecho do louvor...”";
@@ -296,7 +314,7 @@ public sealed partial class MainWindowViewModel
             case "done":
                 EngineStatus = "Reprodução concluída";
                 DecisionLabel = "DONE";
-                TestLabStatusMessage = "Replay WAV concluído.";
+                TestLabStatusMessage = "Áudio de teste concluído.";
                 break;
             case "silence":
                 if (_modeRouter.CurrentPhase == ServicePhase.Sermon && !IsPaused && _runner.AutoAdvanceBibleReading && _runner.CurrentBibleReference is not null)
@@ -326,7 +344,21 @@ public sealed partial class MainWindowViewModel
                     try
                     {
                         bool wasHidden = _runner.IsTextHidden;
-                        await _runner.OnSilenceTickAsync(ev.TimestampSeconds);
+                        AlignmentDecision? held = await _modeRouter.ProcessWorshipSilenceAsync(ev.TimestampSeconds, ev.Trace);
+                        if (held is not null)
+                        {
+                            DecisionLabel = held.Action.ToString().ToUpperInvariant();
+                            ConfidencePercent = Math.Round(held.Confidence * 100, 0);
+                            DecisionReason = held.Reason;
+                            UpdateCurrentSlide(held.TargetIndex);
+                            _ = _auditRecorder.RecordWorshipDecisionAsync(
+                                correlationId,
+                                held,
+                                SongTitle,
+                                ev.TimestampSeconds,
+                                ShadowMode);
+                        }
+
                         if (_runner.IsTextHidden && !wasHidden)
                         {
                             IsTextHidden = true;
@@ -345,6 +377,22 @@ public sealed partial class MainWindowViewModel
                     catch (HttpRequestException ex)
                     {
                         string safe = SanitizeForUi(ex.Message);
+                        if (ev.Trace is { SendFailed: true })
+                        {
+                            DecisionLabel = "ERRO HTTP";
+                            DecisionReason = $"Erro HTTP Holyrics: {safe}";
+                            _ = _auditRecorder.RecordFailureAsync(
+                                correlationId,
+                                AuditEventKind.SlideTransition,
+                                AuditEventOrigin.Automatic,
+                                _modeRouter.CurrentPhase.ToString(),
+                                ShadowMode,
+                                "WorshipSend",
+                                safe,
+                                ev.TimestampSeconds);
+                            break;
+                        }
+
                         DecisionReason = $"Erro HTTP Holyrics (F9): {safe}";
                         _ = _auditRecorder.RecordF9Async(
                             hidden: true,
@@ -371,7 +419,6 @@ public sealed partial class MainWindowViewModel
                     break;
                 }
 
-                string correlationId = EventAuditRecorder.NewCorrelationId();
                 string phaseBefore = _modeRouter.CurrentPhase.ToString();
                 _ = _auditRecorder.RecordTranscriptChunkAsync(
                     correlationId,
@@ -388,7 +435,8 @@ public sealed partial class MainWindowViewModel
                         ev.FullText ?? string.Empty,
                         ev.Text ?? string.Empty,
                         ev.TimestampSeconds,
-                        SelectedBibleVersion);
+                        SelectedBibleVersion,
+                        trace: ev.Trace);
 
                     if (route.ModeChanged)
                     {
@@ -489,10 +537,14 @@ public sealed partial class MainWindowViewModel
                             BibleStatusMessage = route.Note;
                         }
                     }
+
+                    ObserveForSongDiscovery(ev, route, correlationId);
                 }
                 catch (HttpRequestException ex)
                 {
                     string safe = SanitizeForUi(ex.Message);
+                    IsTextHidden = _runner.IsTextHidden;
+                    RaiseBibleStagedPropertiesChanged();
                     bool inSermon = _modeRouter.CurrentPhase == ServicePhase.Sermon;
                     _ = _auditRecorder.RecordFailureAsync(
                         correlationId,
@@ -511,12 +563,19 @@ public sealed partial class MainWindowViewModel
                             ApplyCultoModeUiOnly(1);
                         }
 
-                        AppendBibleLog($"Erro Holyrics (Palavra): {safe}");
+                        BibleStatusMessage = $"Erro Holyrics (Palavra): {safe}";
+                        AppendBibleLog(BibleStatusMessage);
                     }
                     else
                     {
+                        // A troca de slide pode ter sido confirmada mesmo que o F9 tenha falhado: mostra a posição real.
+                        if (_runner.Tracker is { } tracker && Slides.Count > 0)
+                        {
+                            UpdateCurrentSlide(tracker.CurrentIndex);
+                        }
+
                         DecisionLabel = "ERRO HTTP";
-                        DecisionReason = $"Erro HTTP Holyrics (slide mantido/revertido): {safe}";
+                        DecisionReason = $"Erro HTTP Holyrics: {safe}";
                     }
                 }
 
@@ -600,12 +659,7 @@ public sealed partial class MainWindowViewModel
         }
     }
 
-    private string BuildAdaptivePrompt()
-    {
-        // Combina termos do modo ativo com termos-chave do modo secundário para o Whisper reconhecer
-        // tanto referências bíblicas quanto a letra carregada independentemente do modo ativo.
-        return IsSermonMode
-            ? $"{BiblePrompt} {_activeRawLyrics}"
-            : $"{_activeRawLyrics} {BiblePrompt}";
-    }
+    // A letra nunca entra como dica: em trecho instrumental ou confuso, o Whisper a recita como se fosse cantada
+    // (o que troca slides à toa e esconde a troca de música) e demora até três vezes mais.
+    private string? BuildPrompt() => IsSermonMode ? BiblePrompt : null;
 }

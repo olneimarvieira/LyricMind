@@ -151,6 +151,29 @@
                 </ScrollViewer>
               </Border>
 
+              <!-- Busca automática pelo áudio: independente da pesquisa digitada -->
+              <TextBlock Text="{Binding SongDiscoveryStatus}" IsVisible="{Binding HasSongDiscoveryStatus}"
+                         FontSize="11" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap"
+                         MaxLines="3" TextTrimming="CharacterEllipsis" />
+              <Border IsVisible="{Binding HasSongSuggestions}"
+                      Background="{DynamicResource SubCardBg}" BorderBrush="#3B82F6" BorderThickness="1"
+                      CornerRadius="8" Padding="6" MaxHeight="132">
+                <ScrollViewer>
+                  <ItemsControl ItemsSource="{Binding SongSuggestions}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="proj:HolyricsSongSummary">
+                        <Button Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectHolyricsSongCommand}"
+                                CommandParameter="{Binding}"
+                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                Background="Transparent" BorderThickness="0" CornerRadius="6" Padding="8,5" Margin="0,0,0,2">
+                          <TextBlock Text="{Binding DisplayLabel}" FontSize="12" Foreground="{DynamicResource TextPrimary}" TextTrimming="CharacterEllipsis" />
+                        </Button>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </ScrollViewer>
+              </Border>
+
               <!-- Repertório da sessão (sempre visível mesmo com Holyrics desconectado) -->
               <StackPanel Spacing="4">
                 <TextBlock Text="REPERTÓRIO DA SESSÃO" FontSize="10" Foreground="{DynamicResource TextMuted}" FontWeight="Bold"
@@ -429,6 +452,8 @@
                         Foreground="#D97706" FontWeight="SemiBold" />
                 <Border Width="1" Height="18" Background="{DynamicResource BorderSubtle}" Margin="4,0" VerticalAlignment="Center" />
                 <CheckBox Content="F9 no Instrumental" IsChecked="{Binding AutoHideInstrumental}" IsVisible="{Binding IsWorshipMode}" FontSize="12" VerticalAlignment="Center" />
+                <CheckBox Content="Buscar música pelo áudio" IsChecked="{Binding AutoSongSearch}" IsVisible="{Binding IsWorshipMode}" FontSize="12" VerticalAlignment="Center"
+                          ToolTip.Tip="Identifica pelo canto uma música diferente da carregada. AO VIVO, abre a música no Holyrics; em SHADOW, só carrega aqui." />
                 <CheckBox Content="Auto-avanço F9"
                           IsChecked="{Binding AutoAdvanceBibleReading}"
                           IsVisible="{Binding IsSermonMode}"
@@ -520,7 +545,7 @@
                     HorizontalAlignment="Stretch" HorizontalContentAlignment="Left">
               <StackPanel Spacing="2">
                 <TextBlock Text="Testes &amp; Simulação" FontSize="13" FontWeight="SemiBold" Foreground="{Binding SetupLabFg}" />
-                <TextBlock Text="Replay WAV, demo e parser" FontSize="11" Opacity="0.8" Foreground="{Binding SetupLabFg}" />
+                <TextBlock Text="Player de áudio, demo e parser" FontSize="11" Opacity="0.8" Foreground="{Binding SetupLabFg}" />
               </StackPanel>
             </Button>
 
@@ -646,16 +671,32 @@
           <!-- Controles de Ensaio & WAV -->
           <Border Classes="card" Padding="16">
             <StackPanel Spacing="10">
-              <TextBlock Text="Ensaio de Louvor (WAV &amp; Simulação)" FontSize="15" FontWeight="SemiBold" />
+              <TextBlock Text="Ensaio de Louvor (Áudio &amp; Simulação)" FontSize="15" FontWeight="SemiBold" />
 
-              <Grid ColumnDefinitions="Auto,*,Auto,Auto">
-                <TextBlock Grid.Column="0" Text="Arquivo WAV:" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,8,0" />
-                <ComboBox Grid.Column="1" ItemsSource="{Binding AvailableWavFiles}" SelectedItem="{Binding SelectedWavFile}" HorizontalAlignment="Stretch" FontSize="12" />
-                <Button Grid.Column="2" Content="↻" Classes="secondary" Command="{Binding RefreshWavFilesCommand}" Margin="6,0,6,0" Padding="9,5" ToolTip.Tip="Atualizar arquivos .wav em data/audio/" />
-                <Button Grid.Column="3" Content="{Binding RealServiceButtonText}" Command="{Binding ToggleRealServiceCommand}"
-                        Background="{Binding RealServiceButtonBg}" BorderBrush="{Binding RealServiceButtonBorder}"
-                        Foreground="#10B981" FontWeight="SemiBold" />
+              <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto">
+                <TextBlock Grid.Column="0" Text="Áudio:" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                <ComboBox Grid.Column="1" ItemsSource="{Binding AvailableWavFiles}" SelectedItem="{Binding SelectedWavFile}" HorizontalAlignment="Stretch" FontSize="12" AutomationProperties.Name="Áudio de teste" />
+                <Button Grid.Column="2" Content="↻" Classes="secondary" Command="{Binding RefreshWavFilesCommand}" Margin="6,0,0,0" Padding="9,5" ToolTip.Tip="Atualizar a lista de áudios" />
+                <Button Grid.Column="3" Content="Remover" Classes="secondary" Command="{Binding RemoveAudioFileCommand}" IsEnabled="{Binding CanRemoveAudioFile}" Margin="6,0,0,0" Padding="10,5" FontSize="12" ToolTip.Tip="Apaga só a cópia guardada no LyricMind" />
+                <Button Grid.Column="4" Content="+ Adicionar áudio" Classes="secondary" Command="{Binding AddAudioFilesCommand}" IsEnabled="{Binding CanImportAudio}" Margin="6,0,0,0" Padding="10,5" FontSize="12" ToolTip.Tip="Escolher arquivos de áudio (WAV, MP3, FLAC e, no Mac, M4A/AAC/AIFF)" />
               </Grid>
+
+              <!-- Player: a transcrição acompanha a mesma posição do som -->
+              <Border Background="{DynamicResource SubCardBg}" BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="9" Padding="12,6">
+                <Grid ColumnDefinitions="Auto,Auto,*,Auto" IsEnabled="{Binding CanControlReplay}">
+                  <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <Button Content="−10 s" Classes="secondary" Command="{Binding ReplayBackCommand}" Padding="9,5" FontSize="12" ToolTip.Tip="Voltar 10 segundos" />
+                    <Button Content="{Binding ReplayPlayPauseText}" Command="{Binding ReplayPlayPauseCommand}" Width="112" HorizontalContentAlignment="Center"
+                            Background="#1F10B981" BorderBrush="#10B981" Foreground="#10B981" FontWeight="SemiBold" />
+                    <Button Content="+10 s" Classes="secondary" Command="{Binding ReplayForwardCommand}" Padding="9,5" FontSize="12" ToolTip.Tip="Avançar 10 segundos" />
+                    <Button Content="■ Parar" Classes="secondary" Command="{Binding ReplayStopCommand}" IsEnabled="{Binding IsRealServiceActive}" Padding="9,5" FontSize="12" ToolTip.Tip="Parar e voltar ao início" />
+                  </StackPanel>
+                  <TextBlock Grid.Column="1" Text="{Binding ReplayPositionText}" FontSize="12" FontWeight="SemiBold" Width="52" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,10,0" />
+                  <Slider Grid.Column="2" Minimum="0" Maximum="{Binding ReplaySliderMaximum}" Value="{Binding ReplayPositionSeconds, Mode=TwoWay}"
+                          SmallChange="1" LargeChange="10" VerticalAlignment="Center" AutomationProperties.Name="Posição do áudio" />
+                  <TextBlock Grid.Column="3" Text="{Binding ReplayDurationText}" FontSize="12" Foreground="{DynamicResource TextSecondary}" Width="52" VerticalAlignment="Center" Margin="10,0,0,0" />
+                </Grid>
+              </Border>
 
               <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
                 <Button Content="Carregar Demo (Cântico)" Classes="secondary" Command="{Binding LoadSelectedDemoSongCommand}" Padding="10,5" FontSize="12" Margin="0,3,8,3" />
@@ -783,6 +824,7 @@
               <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <Button Content="↻ Atualizar" Classes="secondary" Command="{Binding RefreshAuditReportCommand}" Padding="10,5" FontSize="12" />
                 <Button Content="Apagar Evento" Classes="secondary" Command="{Binding DeleteSelectedEventCommand}" Padding="10,5" FontSize="12" />
+                <Button Content="Limpar Todos" Classes="secondary" Command="{Binding DeleteAllEventsCommand}" Padding="10,5" FontSize="12" />
               </StackPanel>
             </DockPanel>
 
@@ -806,7 +848,7 @@
 
             <Grid ColumnDefinitions="Auto,*,Auto">
               <TextBlock Grid.Column="0" Text="Pasta dos logs:" FontSize="12" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,10,0" />
-              <TextBox Grid.Column="1" Text="{Binding AuditLogDirectory}" PlaceholderText="Vazio = padrão do sistema (%AppData%/LyricMind/logs/events)" Margin="0,0,8,0" />
+              <TextBox Grid.Column="1" Text="{Binding AuditLogDirectory}" PlaceholderText="Vazio = padrão do sistema (%AppData%/LyricMind/logs/events). Em outra pasta, usa a subpasta LyricMind-Logs" Margin="0,0,8,0" />
               <Button Grid.Column="2" Content="Aplicar Pasta" Classes="secondary" Command="{Binding ApplyAuditLogDirectoryCommand}" Padding="10,5" FontSize="12" />
             </Grid>
 

@@ -151,9 +151,7 @@ public sealed class ThemePreferenceController
         try
         {
             string latestTheme = SelectedTheme;
-            AppSettings current = await settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
-            current.Theme = latestTheme;
-            await settingsStore.SaveAsync(current, cancellationToken).ConfigureAwait(false);
+            await settingsStore.UpdateAsync(current => current.Theme = latestTheme, cancellationToken).ConfigureAwait(false);
         }
         finally
         {

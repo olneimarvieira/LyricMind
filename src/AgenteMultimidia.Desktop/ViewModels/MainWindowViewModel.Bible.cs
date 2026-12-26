@@ -364,13 +364,7 @@ public sealed partial class MainWindowViewModel
 
         try
         {
-            await _holyrics.ShowVerseAsync(target);
-            if (_runner.IsBibleStagedHidden)
-            {
-                await _runner.SetTextHiddenAsync(false);
-            }
-
-            _runner.RecordManualBibleProjection(target);
+            await _runner.ProjectManualVerseAsync(target);
             IsTextHidden = _runner.IsTextHidden;
             RaiseBibleStagedPropertiesChanged();
             if (!ShadowMode)
@@ -441,13 +435,7 @@ public sealed partial class MainWindowViewModel
 
         try
         {
-            await _holyrics.ShowVerseAsync(target);
-            if (_runner.IsBibleStagedHidden)
-            {
-                await _runner.SetTextHiddenAsync(false);
-            }
-
-            _runner.RecordManualBibleProjection(target);
+            await _runner.ProjectManualVerseAsync(target);
             IsTextHidden = _runner.IsTextHidden;
             RaiseBibleStagedPropertiesChanged();
             if (!ShadowMode)

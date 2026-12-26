@@ -24,6 +24,18 @@ public sealed class TranscriptDeltaExtractorTests
         Assert.Equal(string.Empty, delta);
     }
 
+    [Theory]
+    [InlineData("minha música é pra Ti, Senhor", false)]
+    [InlineData("com aplausos e louvor ao Rei", false)]
+    [InlineData("tchau tristeza, a alegria chegou", false)]
+    [InlineData("Música", true)]
+    [InlineData("[Música] [Música]", true)]
+    [InlineData("(Aplausos)", true)]
+    [InlineData("Tchau, tchau!", true)]
+    [InlineData("Então é isso, obrigado por assistir ao vídeo", true)]
+    public void IsHallucination_KeepsLyricsThatContainCommonWords(string text, bool expected) =>
+        Assert.Equal(expected, TranscriptDeltaExtractor.IsHallucination(text));
+
     [Fact]
     public void IsHallucination_FiltersCommonWhisperSilenceArtifacts()
     {
@@ -75,4 +87,22 @@ public sealed class TranscriptDeltaExtractorTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void IsRepetitionLoop_RejectsOnlyImpossibleRepetition()
+    {
+        Assert.True(TranscriptDeltaExtractor.IsRepetitionLoop(string.Join(' ', Enumerable.Repeat("brilha eterna luz", 9))));
+        Assert.True(TranscriptDeltaExtractor.IsRepetitionLoop(string.Join(", ", Enumerable.Repeat("seis", 80))));
+        Assert.False(TranscriptDeltaExtractor.IsRepetitionLoop("santo santo santo santo santo santo santo santo"));
+        Assert.False(TranscriptDeltaExtractor.IsRepetitionLoop("brilha eterna luz brilha eterna luz brilha eterna luz"));
+        Assert.False(TranscriptDeltaExtractor.IsRepetitionLoop(null));
+    }
+
+    [Theory]
+    [InlineData("E aí", true)]
+    [InlineData("A CIDADE NO BRASIL", true)]
+    [InlineData("E aí eu cantarei", false)]
+    [InlineData("Aleluia", false)]
+    public void IsHallucination_CoversWhatWasHeardOverInstrumentals(string text, bool expected) =>
+        Assert.Equal(expected, TranscriptDeltaExtractor.IsHallucination(text));
 }

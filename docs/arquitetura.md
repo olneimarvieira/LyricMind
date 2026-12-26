@@ -67,7 +67,7 @@ flowchart TD
     end
 
     G --> Guard
-    Guard -->|"Aprovado"| P["ActionNext / ActionGoToIndex (0-based)"]
+    Guard -->|"Aprovado"| P["ActionGoToIndex (0-based) · ActionNext só com índices não confiáveis"]
     Guard -->|"Rejeitado"| H["HOLD (mantém slide atual)"]
 ```
 
@@ -146,7 +146,7 @@ flowchart LR
     E1["Whisper Chunk (#corr)"] --> REC["EventAuditRecorder (opt-in · isolamento de falhas I/O)"]
     E2["Slide / Versículo / F9 / Modo (#corr)"] --> REC
     REC --> SAN["Sanitização (remove token= / Bearer / api_key · zero áudio)"]
-    SAN --> DISK["NDJSON Local (%AppData%/LyricMind/logs/events/<eventId>.jsonl)"]
+    SAN --> DISK["NDJSON Local (%AppData%/LyricMind/logs/events/<eventId>.jsonl ou <pasta escolhida>/LyricMind-Logs)"]
     DISK --> REP["Setup → Relatório Pós-Culto"]
     OP["Operador julga linha do tempo (Acerto / Erro / Omissão)"] --> EVAL["<eventId>.eval.json"]
     EVAL --> REP
@@ -159,6 +159,18 @@ flowchart LR
 | **Assertividade avaliada** | Calculada **somente** após julgamento humano (`✓ Acerto`, `✗ Erro`, `⊘ Omissão`), com denominador e não avaliados explícitos. |
 | **Enviado (sem retorno)** | Comando HTTP 200 aceito pelo Holyrics em métodos documentados sem retorno (`ShowVerse`, `ActionNext`, `ShowLyrics`, `SetF9`) — distinto de `Simulado (SHADOW)` e `Confirmado` (leitura de retorno). |
 
+### Rastreio de latência por janela
+
+Com a auditoria ligada, cada janela de áudio gera uma linha `WindowTrace` no NDJSON, inclusive as que não têm texto novo. Elas não aparecem na linha do tempo nem nas métricas. O campo `timing` traz milissegundos contados a partir do fim da janela: retorno do reconhecimento (`asrReturnedMs`), decisão (`decidedMs`), envio e resposta HTTP do Holyrics (`sendStartedMs`, `sendFinishedMs`) e se o cooldown segurou a troca (`blockedByCooldown`). A resposta HTTP não prova quando o telão mudou.
+
+`python3 scripts/analisar_latencia.py <evento>.jsonl --inicios inicios.csv` compara as trocas com o início audível de cada slide.
+
+**Reconhecimento:** a letra carregada não é enviada ao Whisper como dica. Em áudio instrumental ele a recitava como se fosse cantada e levava até 3 s por janela. Repetições impossíveis numa janela de 4 s são descartadas.
+
+**Busca pelo áudio:** as pesquisas usam trechos de 2 e 3 palavras, para que uma palavra mal transcrita não estrague todas. Cada tentativa gera uma linha `SongSearch` com o trecho ouvido, as pesquisas enviadas, as músicas comparadas e o motivo da conclusão. Trechos distorcidos somam indícios (até 5 tentativas), e uma troca de música apaga os anteriores.
+
+**Cooldown:** logo após uma troca automática, retornos e saltos esperam, mas o avanço ao slide seguinte é aceito se o trecho pertencer claramente a ele. O que foi ouvido nesse intervalo é reavaliado em seguida, mesmo sem palavras novas. Depois de uma escolha manual, nada é trocado até o cooldown acabar.
+
 ---
 
 ## 5. Integração HTTP com Holyrics API Server
@@ -167,8 +179,8 @@ flowchart LR
 | :--- | :--- | :--- |
 | `GetCurrentPresentation` | Teste de conexão + sincronização automática em 2 níveis (2,5 s) | Somente leitura (`include_slides=false` leve em ticks estáveis; `include_slides=true` ao trocar música) |
 | `GetSong` | Fallback de slides e abertura a partir da busca (`{"id": "..."}`) | Somente leitura |
-| `SearchLyrics` | Busca manual de louvores por título/trecho (`{"text": "...", "lyrics": true}`) | Somente leitura (v2.19.0+) |
-| `ShowLyrics` | Abrir música pesquisada e reabrir música retida ao voltar da Palavra | Escrita (bloqueada em `SHADOW` / Pausa; sem retorno) |
+| `SearchLyrics` | Busca manual por título/trecho e busca automática pelo trecho cantado (`{"text": "...", "lyrics": true}`) | Somente leitura (v2.19.0+) |
+| `ShowLyrics` | Abrir música pesquisada ou identificada pelo áudio e reabrir música retida ao voltar da Palavra | Escrita (bloqueada em `SHADOW` / Pausa; sem retorno) |
 | `ActionNext` / `ActionPrevious` / `ActionGoToIndex` | Navegação de slides (índice 0-based) | Escrita (bloqueada em `SHADOW` / Pausa; sem retorno) |
 | `SetF9` | Ocultar/mostrar texto mantendo o slide | Escrita (bloqueada em `SHADOW` / Pausa; sem retorno) |
 | `ShowVerse` | Projeção de referência bíblica na versão selecionada | Escrita (bloqueada em `SHADOW` / Pausa; sem retorno) |
@@ -190,7 +202,7 @@ flowchart LR
 
 ## 7. Camadas do Projeto (.NET 10)
 
-- **`src/AgenteMultimidia.Core`**: núcleo sem dependência de UI ou SO — `Alignment/` (`TextNormalizer`, `SlideTracker`), `Bible/` (`BibleCanon`, `BibleReferenceParser`, `BibleVoiceCommandParser`, `BiblePreviewService`, `BibleVersionDetector`), `Orchestration/` (`LiveProjectionRunner`, `ServiceModeRouter`), `Audit/` (`AuditModels`, `EventAuditRecorder`), `Appearance/` (`ThemePreferenceController`) e `Discovery/`.
+- **`src/AgenteMultimidia.Core`**: núcleo sem dependência de UI ou SO — `Alignment/` (`TextNormalizer`, `SlideTracker`), `Bible/` (`BibleCanon`, `BibleReferenceParser`, `BibleVoiceCommandParser`, `BiblePreviewService`, `BibleVersionDetector`), `Orchestration/` (`LiveProjectionRunner`, `ServiceModeRouter`), `Audit/` (`AuditModels`, `EventAuditRecorder`), `Appearance/` (`ThemePreferenceController`) e `Discovery/` (`SongDiscoveryService`, `SongIdentifier`, `LyricsFormatter`).
 - **`src/AgenteMultimidia.Infrastructure`**: `Audio/SoundFlowAudioCapture`, `Stt/NativeWhisperSession` + `TranscriptDeltaExtractor` + `HardwareAdvisor`, `Projection/HolyricsClient`, `Bible/LocalJsonBibleTextProvider` + `LocalConsultationBibleProvider` e `Persistence/JsonSettingsStore` + `JsonlEventAuditStore` + `SqliteSongTransitionStore` (`lyricmind.db`).
 - **`src/AgenteMultimidia.Desktop`**: interface Avalonia UI `12.2.2` com menu unificado (**Culto** — palco único que alterna suavemente entre **Louvor** e **Palavra** com controles laterais sempre visíveis — e **Setup** em 3 seções: **Conexões & Áudio + SQLite**, **Testes & Simulação** e **Relatório Pós-Culto**).
 - **`tests/AgenteMultimidia.Core.Tests`**: suíte determinística com mocks HTTP, relógio controlado e dados sintéticos (sem tocar credenciais ou API real).

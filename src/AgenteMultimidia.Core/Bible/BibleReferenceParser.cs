@@ -96,6 +96,34 @@ public sealed partial class BibleReferenceParser
         "momento", "tempo", "povo", "lugar", "coracao", "passo", "passos", "caminho", "vida", "historia"
     };
 
+    // Unidades e substantivos contáveis que, depois de um número, indicam quantidade e não capítulo
+    // ("Lucas 12 anos", "Daniel 3 dias"). Substantivos no singular ficam de fora: "João 14 caminho, verdade e vida".
+    private static readonly HashSet<string> CountedNouns = new(StringComparer.Ordinal)
+    {
+        "dias", "vezes", "homens", "mulheres", "irmaos", "irmas", "anos", "aninhos", "horas", "coisas", "palavras",
+        "momentos", "passos", "minutos", "segundos", "semanas", "meses", "filhos", "filhas", "pessoas", "jovens",
+        "criancas", "amigos", "reais", "mil", "milhoes", "quilos", "metros", "quilometros", "moedas", "pontos"
+    };
+
+    // Artigos, possessivos e tratamentos que, antes de um nome próprio, indicam a pessoa e não o livro.
+    private static readonly HashSet<string> PersonCuesBeforeName = new(StringComparer.Ordinal)
+    {
+        "o", "a", "ao", "do", "da", "meu", "minha", "nosso", "seu", "sua", "filho", "filha", "irmao", "irma",
+        "pastor", "pastora", "amigo", "menino", "jovem", "senhor", "e", "com", "para", "pro", "que", "chamado"
+    };
+
+    private static readonly HashSet<string> ReadingCuesBeforeBook = new(StringComparer.Ordinal)
+    {
+        "em", "no", "na", "livro", "evangelho", "carta", "epistola", "profeta", "texto", "leitura", "ler", "leia",
+        "leiam", "lemos", "lendo", "abra", "abram", "abrir", "abrindo", "biblia", "referencia", "segundo", "conforme"
+    };
+
+    private static readonly HashSet<string> ReadingCuesAfterReference = new(StringComparer.Ordinal)
+    {
+        "diz", "dizem", "dizia", "fala", "afirma", "declara", "ensina", "relata", "narra", "registra", "mostra",
+        "esta", "a", "do", "da", "na", "no", "nvi", "ara", "acf", "ntlh", "aa", "arc", "nvt", "kjv", "naa"
+    };
+
     private static readonly Dictionary<string, int> UnitWords = new(StringComparer.Ordinal)
     {
         ["um"] = 1, ["uma"] = 1, ["primeiro"] = 1, ["primeira"] = 1,
@@ -242,9 +270,14 @@ public sealed partial class BibleReferenceParser
         }
 
         // 1B. Referência completa: "isaias 55", "joao 3:16-18", "salmos 23 versiculo 1 ao 4", "romanos oito vinte e oito"
-        Match full = FullRefRegex.Match(prepared);
-        if (full.Success)
+        //     Percorre todas as ocorrências: um "Lucas 12 anos" não pode esconder um "Romanos 8:28" mais adiante.
+        for (Match full = FullRefRegex.Match(prepared); full.Success; full = full.NextMatch())
         {
+            if (IsColloquialNumberAfterName(prepared, full))
+            {
+                continue;
+            }
+
             string alias = full.Groups["book"].Value.Trim();
             if (IsAllowedAliasMatch(alias, transcript, prepared, full))
             {
@@ -593,6 +626,45 @@ public sealed partial class BibleReferenceParser
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Decide se "livro + número" é conversa comum ("meu filho Lucas 12 anos") e não referência.
+    /// Quem diz "capítulo" ou "versículo" sempre é aceito. Livros que também são nomes de pessoas precisam ainda
+    /// de um sinal de leitura, a não ser que a referência encerre o trecho ("... Isaías 55").
+    /// </summary>
+    private static bool IsColloquialNumberAfterName(string prepared, Match match)
+    {
+        if (match.Value.Contains("capitulo", StringComparison.Ordinal)
+            || match.Value.Contains("versiculo", StringComparison.Ordinal)
+            || match.Value.Contains("verso", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string[] before = prepared[..match.Index].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        string[] after = prepared[(match.Index + match.Length)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (after.Length > 0 && CountedNouns.Contains(after[0]))
+        {
+            return true;
+        }
+
+        if (match.Groups["verse"].Success || !PersonNameBooks.Contains(match.Groups["book"].Value))
+        {
+            return false;
+        }
+
+        // Até 3 palavras antes: "abra em João 3", "no evangelho de Lucas 12", "no livro do profeta Daniel 3".
+        bool cueBefore = before.TakeLast(3).Any(ReadingCuesBeforeBook.Contains);
+        bool verseLater = after.Any(t => t is "capitulo" or "versiculo" or "versiculos" or "verso" or "versos");
+        if (cueBefore || verseLater)
+        {
+            return false;
+        }
+
+        bool namesPerson = before.Length > 0 && PersonCuesBeforeName.Contains(before[^1]);
+        bool cueAfter = after.Length > 0 && ReadingCuesAfterReference.Contains(after[0]);
+        return namesPerson || !(after.Length == 0 || cueAfter);
     }
 
     private static bool TryMatchBookAliasAt(string[] tokens, int startIndex, out string alias, out int tokenCount)

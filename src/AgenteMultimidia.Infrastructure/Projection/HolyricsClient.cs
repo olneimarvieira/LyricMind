@@ -36,7 +36,7 @@ public sealed record HolyricsSongSummary(
 /// Cliente HTTP para o Holyrics API Server local (Arquivo > Configurações > API Server).
 /// Referência: https://github.com/holyrics/API-Server
 /// </summary>
-public sealed partial class HolyricsClient : IProjectionController
+public sealed partial class HolyricsClient : IProjectionController, ISongLibrary
 {
     private sealed record EndpointConfig(string BaseUrl, string Token);
 
@@ -83,6 +83,11 @@ public sealed partial class HolyricsClient : IProjectionController
     /// </summary>
     public bool AllowInsecureRemoteHttp { get; set; }
     public string NormalizedBaseUrl => _endpoint.BaseUrl;
+
+    /// <summary>
+    /// Indica se há endereço e token em uso (salvos ou testados), independentemente do que está sendo digitado na tela.
+    /// </summary>
+    public bool IsConfigured => _endpoint is { BaseUrl.Length: > 0, Token.Length: > 0 };
 
     public void Configure(string? baseUrl, string? token)
     {
@@ -263,9 +268,29 @@ public sealed partial class HolyricsClient : IProjectionController
         return result.Success;
     }
 
-    public async Task<HolyricsConnectionResult> TestConnectionDetailedAsync(CancellationToken cancellationToken = default)
+    public Task<HolyricsConnectionResult> TestConnectionDetailedAsync(CancellationToken cancellationToken = default) =>
+        TestEndpointAsync(_endpoint, cancellationToken);
+
+    /// <summary>
+    /// Testa um endereço ainda não salvo e só passa a usá-lo se ele responder, sem derrubar a conexão em uso.
+    /// </summary>
+    public async Task<HolyricsConnectionResult> TestAndConfigureAsync(
+        string? baseUrl,
+        string? token,
+        CancellationToken cancellationToken = default)
     {
-        EndpointConfig endpoint = _endpoint;
+        EndpointConfig candidate = new(NormalizeBaseUrl(baseUrl), (token ?? string.Empty).Trim());
+        HolyricsConnectionResult result = await TestEndpointAsync(candidate, cancellationToken).ConfigureAwait(false);
+        if (result.Success)
+        {
+            _endpoint = candidate;
+        }
+
+        return result;
+    }
+
+    private async Task<HolyricsConnectionResult> TestEndpointAsync(EndpointConfig endpoint, CancellationToken cancellationToken)
+    {
         if (string.IsNullOrWhiteSpace(endpoint.BaseUrl)
             || !Uri.TryCreate(endpoint.BaseUrl, UriKind.Absolute, out Uri? baseUri)
             || (baseUri.Scheme != Uri.UriSchemeHttp && baseUri.Scheme != Uri.UriSchemeHttps))
@@ -313,6 +338,15 @@ public sealed partial class HolyricsClient : IProjectionController
                     code,
                     $"Holyrics respondeu HTTP {code}, mas com erro da API: {apiError}",
                     "Verifique o token e se a ação GetCurrentPresentation está liberada no Holyrics.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(body) && !IsJson(body))
+            {
+                return new HolyricsConnectionResult(
+                    false,
+                    code,
+                    "O endereço respondeu, mas não parece ser o API Server do Holyrics (a resposta não é JSON).",
+                    "Confira o IP e a porta.");
             }
 
             return new HolyricsConnectionResult(
@@ -380,27 +414,8 @@ public sealed partial class HolyricsClient : IProjectionController
             return null;
         }
 
-        using JsonDocument doc = JsonDocument.Parse(raw);
-        JsonElement root;
-        if (doc.RootElement.TryGetProperty("data", out JsonElement data))
-        {
-            if (data.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
-            {
-                return null;
-            }
-
-            if (data.ValueKind != JsonValueKind.Object)
-            {
-                return null;
-            }
-
-            root = data;
-        }
-        else if (doc.RootElement.ValueKind == JsonValueKind.Object)
-        {
-            root = doc.RootElement;
-        }
-        else
+        using JsonDocument doc = ParseResponse(raw, "GetCurrentPresentation");
+        if (!TryGetPayloadObject(doc.RootElement, out JsonElement root))
         {
             return null;
         }
@@ -470,22 +485,8 @@ public sealed partial class HolyricsClient : IProjectionController
             return null;
         }
 
-        using JsonDocument doc = JsonDocument.Parse(raw);
-        JsonElement root;
-        if (doc.RootElement.TryGetProperty("data", out JsonElement data))
-        {
-            if (data.ValueKind != JsonValueKind.Object)
-            {
-                return null;
-            }
-
-            root = data;
-        }
-        else if (doc.RootElement.ValueKind == JsonValueKind.Object)
-        {
-            root = doc.RootElement;
-        }
-        else
+        using JsonDocument doc = ParseResponse(raw, "GetSong");
+        if (!TryGetPayloadObject(doc.RootElement, out JsonElement root))
         {
             return null;
         }
@@ -524,9 +525,10 @@ public sealed partial class HolyricsClient : IProjectionController
             return [];
         }
 
-        using JsonDocument doc = JsonDocument.Parse(raw);
+        using JsonDocument doc = ParseResponse(raw, "SearchLyrics");
         JsonElement listElement;
-        if (doc.RootElement.TryGetProperty("data", out JsonElement data) && data.ValueKind == JsonValueKind.Array)
+        if (doc.RootElement.ValueKind == JsonValueKind.Object
+            && doc.RootElement.TryGetProperty("data", out JsonElement data) && data.ValueKind == JsonValueKind.Array)
         {
             listElement = data;
         }
@@ -566,6 +568,12 @@ public sealed partial class HolyricsClient : IProjectionController
         return results;
     }
 
+    async Task<IReadOnlyList<Song>> ISongLibrary.FindSongsByLyricsAsync(string snippet, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<HolyricsSongSummary> found = await SearchSongsAsync(snippet, searchInLyrics: true, cancellationToken).ConfigureAwait(false);
+        return [.. found.Select(s => new Song(s.Id, s.Title, s.Artist))];
+    }
+
     public Task NextSlideAsync(CancellationToken cancellationToken = default) =>
         SendAsync("ActionNext", new { }, mutating: true, cancellationToken);
 
@@ -573,8 +581,49 @@ public sealed partial class HolyricsClient : IProjectionController
         SendAsync("ActionPrevious", new { }, mutating: true, cancellationToken);
 
     public Task GoToIndexAsync(int index, CancellationToken cancellationToken = default) =>
-        // Nota: validar o nome exato do campo `index` conforme a versão instalada do Holyrics.
+        // Documentação oficial (README #actiongotoindex, v2.19.0+): `index` começa em zero.
         SendAsync("ActionGoToIndex", new { index }, mutating: true, cancellationToken);
+
+    /// <summary>
+    /// Lê o slide exibido e o estado real do F9. Se o token não tiver a permissão GetF9, o F9 volta como desconhecido.
+    /// </summary>
+    public async Task<RemoteProjectionState?> GetProjectionStateAsync(CancellationToken cancellationToken = default)
+    {
+        HolyricsPresentationInfo? info = await GetCurrentPresentationAsync(includeSlides: true, cancellationToken).ConfigureAwait(false);
+        bool? textHidden = null;
+        try
+        {
+            textHidden = ParseBooleanData(await SendAsync("GetF9", new { }, mutating: false, cancellationToken).ConfigureAwait(false));
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode is not null)
+        {
+            // O Holyrics respondeu, mas recusou a ação (ex.: permissão GetF9 ausente no token).
+        }
+
+        return new RemoteProjectionState(info?.Id, info?.SlideIndex, info?.InlineSong?.Items.Count, textHidden);
+    }
+
+    private static bool? ParseBooleanData(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(body);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("data", out JsonElement data)
+                && data.ValueKind is (JsonValueKind.True or JsonValueKind.False)
+                    ? data.GetBoolean()
+                    : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>
     /// Ativa/desativa o F9 (ocultar texto / tela limpa) no Holyrics sem sair do slide atual.
@@ -675,7 +724,7 @@ public sealed partial class HolyricsClient : IProjectionController
 
         string url = BuildActionUrl(endpoint, action);
         using HttpRequestMessage request = CreateJsonPostRequest(url, payload);
-        using HttpResponseMessage response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        using HttpResponseMessage response = await SendWithTimeoutAsync(request, action, cancellationToken).ConfigureAwait(false);
         string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
@@ -696,6 +745,68 @@ public sealed partial class HolyricsClient : IProjectionController
         }
 
         return body;
+    }
+
+    private async Task<HttpResponseMessage> SendWithTimeoutAsync(HttpRequestMessage request, string action, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            // O HttpClient sinaliza timeout como cancelamento, que seria ignorado como se o usuário tivesse desistido.
+            throw new HolyricsCommunicationException(
+                $"O Holyrics não respondeu a tempo na ação {action}. Confira a rede e se o Holyrics está aberto.",
+                ex);
+        }
+    }
+
+    private static bool IsJson(string body)
+    {
+        try
+        {
+            using JsonDocument _ = JsonDocument.Parse(body);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static JsonDocument ParseResponse(string body, string action)
+    {
+        try
+        {
+            return JsonDocument.Parse(body);
+        }
+        catch (JsonException ex)
+        {
+            throw new HolyricsCommunicationException(
+                $"Resposta inválida na ação {action}: o endereço configurado não devolveu JSON do Holyrics.",
+                ex,
+                HttpStatusCode.OK);
+        }
+    }
+
+    /// <summary>
+    /// Localiza o objeto útil da resposta: <c>data</c> quando presente, ou a própria raiz.
+    /// </summary>
+    private static bool TryGetPayloadObject(JsonElement root, out JsonElement payload)
+    {
+        payload = root;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        if (root.TryGetProperty("data", out JsonElement data))
+        {
+            payload = data;
+        }
+
+        return payload.ValueKind == JsonValueKind.Object;
     }
 
     private static SocketException? FindSocketException(Exception ex)
@@ -879,8 +990,8 @@ public sealed partial class HolyricsClient : IProjectionController
             int idx = 0;
             foreach (JsonElement item in paragraphs.EnumerateArray())
             {
-                string? text = item.ValueKind == JsonValueKind.Object && item.TryGetProperty("text", out JsonElement t)
-                    ? t.GetString()
+                string? text = item.ValueKind == JsonValueKind.Object
+                    ? TryGetString(item, "text")
                     : item.ValueKind == JsonValueKind.String ? item.GetString() : null;
                 string? section = item.ValueKind == JsonValueKind.Object
                     ? TryGetString(item, "slide_description") ?? TryGetString(item, "description")

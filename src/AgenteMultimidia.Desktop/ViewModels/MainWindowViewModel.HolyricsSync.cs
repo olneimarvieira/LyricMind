@@ -39,8 +39,7 @@ public sealed partial class MainWindowViewModel
         SetupMessage = "Testando conexão com o Holyrics API Server...";
         try
         {
-            _holyrics.Configure(HolyricsUrl, HolyricsToken);
-            HolyricsConnectionResult result = await _holyrics.TestConnectionDetailedAsync();
+            HolyricsConnectionResult result = await _holyrics.TestAndConfigureAsync(HolyricsUrl, HolyricsToken);
             SetHolyricsConnectedState(
                 result.Success,
                 result.Success
@@ -80,7 +79,7 @@ public sealed partial class MainWindowViewModel
                 {
                     await Task.Delay(TimeSpan.FromMilliseconds(2500), cts.Token).ConfigureAwait(false);
                     bool inOfflineLabTest = IsRealServiceActive || _isSimulationActive || (IsSetupTab && IsSetupLabSection && _isDemoSongLoaded);
-                    if (!inOfflineLabTest && !string.IsNullOrWhiteSpace(HolyricsUrl) && !string.IsNullOrWhiteSpace(HolyricsToken))
+                    if (!inOfflineLabTest && _holyrics.IsConfigured)
                     {
                         await SyncFromHolyricsAsync(showFeedback: false).ConfigureAwait(false);
                     }
@@ -128,7 +127,6 @@ public sealed partial class MainWindowViewModel
 
         try
         {
-            _holyrics.Configure(HolyricsUrl, HolyricsToken);
             long pollEpoch = _modeRouter.CaptureRemoteSyncEpoch();
 
             // Polling em 2 níveis:
@@ -148,6 +146,7 @@ public sealed partial class MainWindowViewModel
             if (info is null)
             {
                 _lastRemoteHeaderKey = null;
+                ForgetRemoteSongIfReplacedInShadow();
                 Dispatcher.UIThread.Post(() =>
                 {
                     SetHolyricsConnectedState(true, "Conectado ✓");
@@ -165,6 +164,7 @@ public sealed partial class MainWindowViewModel
                 || string.Equals(info.Type, "VERSE", StringComparison.OrdinalIgnoreCase))
             {
                 _lastRemoteHeaderKey = null;
+                ForgetRemoteSongIfReplacedInShadow();
                 string bibleRemoteKey = $"{info.Id ?? string.Empty}|{info.Title ?? string.Empty}|{info.SlideIndex}";
                 Dispatcher.UIThread.Post(() =>
                 {
@@ -212,7 +212,7 @@ public sealed partial class MainWindowViewModel
                             }
                         }
 
-                        if (info.SlideIndex is int remoteIdx && !IsMicActive && Slides.Count > 0 && remoteIdx != _currentSlideIndex)
+                        if (info.SlideIndex is int remoteIdx && !IsMicActive && !IsShadowOnlySongLoaded && Slides.Count > 0 && remoteIdx != _currentSlideIndex)
                         {
                             int clamped = Math.Clamp(remoteIdx, 0, Slides.Count - 1);
                             _runner.Tracker?.SetCurrentIndex(clamped);
@@ -291,7 +291,10 @@ public sealed partial class MainWindowViewModel
                     _isDemoSongLoaded = false;
                     _runner.IsOfflineTestSession = false;
                     _activeRawLyrics = string.Join("\n\n", song.Items.Where(s => !string.IsNullOrWhiteSpace(s.Text)).Select(s => s.Text));
-                    _runner.LoadSong(song, startIndex: idx);
+                    _runner.LoadSong(
+                        song,
+                        startIndex: idx,
+                        remoteIndexesReliable: info.InlineSong is not null && !info.HasSlideNumberGaps);
                     _ = _runner.LoadLearnedTransitionPriorsAsync();
                     _modeRouter.RetainLoadedHolyricsSong(info.Id, song, info.HasSlideNumberGaps);
                     AddSessionSong(new HolyricsSongSummary(info.Id ?? song.Id, song.Title, song.Artist));
@@ -303,9 +306,14 @@ public sealed partial class MainWindowViewModel
                     }
 
                     UpdateCurrentSlide(idx);
+                    if (isNewSong)
+                    {
+                        ResetDiscoveryForNewSong();
+                    }
+
                     DecisionReason = $"Música sincronizada do Holyrics: {song.Title} ({song.Items.Count} slides · slide {idx + 1}).";
                 }
-                else if (info.SlideIndex is int remoteIdx && !IsMicActive && remoteIdx != _currentSlideIndex)
+                else if (info.SlideIndex is int remoteIdx && !IsMicActive && !IsShadowOnlySongLoaded && remoteIdx != _currentSlideIndex)
                 {
                     int clamped = Math.Clamp(remoteIdx, 0, Slides.Count - 1);
                     _runner.Tracker?.SetCurrentIndex(clamped);
@@ -330,6 +338,38 @@ public sealed partial class MainWindowViewModel
         {
             _holyricsSyncGate.Release();
         }
+    }
+
+    /// <summary>
+    /// Se a tela mostra uma música achada só em SHADOW, esquece a última sincronizada para que ela seja
+    /// recarregada caso volte a ser aberta no Holyrics.
+    /// </summary>
+    private void ForgetRemoteSongIfReplacedInShadow()
+    {
+        if (IsShadowOnlySongLoaded)
+        {
+            _lastSyncedHolyricsSongId = null;
+        }
+    }
+
+    private void LoadHolyricsSongLocally(HolyricsSongSummary summary, Song song, int startIndex)
+    {
+        _isDemoSongLoaded = false;
+        _runner.IsOfflineTestSession = false;
+        _activeRawLyrics = string.Join("\n\n", song.Items.Where(s => !string.IsNullOrWhiteSpace(s.Text)).Select(s => s.Text));
+        _runner.LoadSong(song, startIndex, remoteIndexesReliable: false);
+        _ = _runner.LoadLearnedTransitionPriorsAsync();
+        _modeRouter.RetainLoadedHolyricsSong(summary.Id, song, false);
+        SongTitle = $"{song.Title} (Holyrics)";
+        Slides.Clear();
+        foreach (Slide s in song.Items)
+        {
+            Slides.Add(new SlideItemViewModel(s) { ShadowMode = ShadowMode });
+        }
+
+        UpdateCurrentSlide(startIndex);
+        AddSessionSong(summary);
+        ResetDiscoveryForNewSong();
     }
 
     private void AddSessionSong(HolyricsSongSummary song)
@@ -367,7 +407,7 @@ public sealed partial class MainWindowViewModel
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(HolyricsUrl) || string.IsNullOrWhiteSpace(HolyricsToken))
+        if (!_holyrics.IsConfigured)
         {
             WorshipSearchStatus = "Conecte o Holyrics em Setup → Conexões & Áudio para pesquisar músicas.";
             RaisePropertyChanged(nameof(HasWorshipSearchStatus));
@@ -379,7 +419,6 @@ public sealed partial class MainWindowViewModel
 
         try
         {
-            _holyrics.Configure(HolyricsUrl, HolyricsToken);
             IReadOnlyList<HolyricsSongSummary> matches = await _holyrics.SearchSongsAsync(query, searchInLyrics: true);
             foreach (HolyricsSongSummary item in matches)
             {
@@ -403,7 +442,6 @@ public sealed partial class MainWindowViewModel
     {
         try
         {
-            _holyrics.Configure(HolyricsUrl, HolyricsToken);
             Song? song = await _holyrics.GetSongAsync(summary.Id);
             if (song is null || song.Items.Count == 0)
             {
@@ -412,28 +450,14 @@ public sealed partial class MainWindowViewModel
                 return;
             }
 
-            _isDemoSongLoaded = false;
-            _runner.IsOfflineTestSession = false;
             ResetHolyricsSyncCache();
-            _activeRawLyrics = string.Join("\n\n", song.Items.Where(s => !string.IsNullOrWhiteSpace(s.Text)).Select(s => s.Text));
-            _runner.LoadSong(song, startIndex: 0);
-            _ = _runner.LoadLearnedTransitionPriorsAsync();
-            _modeRouter.RetainLoadedHolyricsSong(summary.Id, song, false);
-            SongTitle = $"{song.Title} (Holyrics)";
-            Slides.Clear();
-            foreach (Slide s in song.Items)
-            {
-                Slides.Add(new SlideItemViewModel(s) { ShadowMode = ShadowMode });
-            }
-
-            UpdateCurrentSlide(0);
-            AddSessionSong(summary);
+            LoadHolyricsSongLocally(summary, song, startIndex: 0);
             HolyricsSearchResults.Clear();
             RaisePropertyChanged(nameof(HasWorshipSearchResults));
 
             if (!ShadowMode)
             {
-                await _holyrics.ShowSongAsync(summary.Id);
+                await _runner.ReopenSongAsync(summary.Id);
                 DecisionReason = $"Música aberta no Holyrics: {song.Title} ({song.Items.Count} slides).";
             }
             else

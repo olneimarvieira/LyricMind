@@ -21,7 +21,8 @@ public sealed partial class MainWindowViewModel
                 SelectedAudioSource = settings.AudioDeviceName;
             }
 
-            ShadowMode = settings.StartInShadowMode;
+            // Regra absoluta de segurança de cabine: o LyricMind SEMPRE abre em SHADOW MODE.
+            ShadowMode = true;
             _themeController.LoadFromSettings(settings.Theme, DetectSystemIsDark());
             ApplyTheme(_themeController.SelectedTheme);
             RaiseThemePropertiesChanged();
@@ -40,6 +41,14 @@ public sealed partial class MainWindowViewModel
             EnableAuditLogging = settings.EnableAuditLogging;
 
             _holyrics.Configure(HolyricsUrl, HolyricsToken);
+            if (_settingsStore.LastWarning is { } warning)
+            {
+                ShowStatusEverywhere(warning);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ShowStatusEverywhere($"Não foi possível ler as configurações salvas: {SanitizeForUi(ex.Message)}");
         }
         finally
         {
@@ -48,6 +57,7 @@ public sealed partial class MainWindowViewModel
 
         try
         {
+            await _auditStore.MigrateLegacyLogsAsync();
             int pruned = await _auditStore.PruneExpiredEventsAsync(AuditLogRetentionDays);
             if (pruned > 0)
             {
@@ -75,27 +85,25 @@ public sealed partial class MainWindowViewModel
         string normalizedUrl = HolyricsClient.NormalizeBaseUrl(HolyricsUrl);
         string cleanToken = (HolyricsToken ?? string.Empty).Trim();
         _auditRecorder.ConfigureEvent(_auditRecorder.ActiveEventId, ActiveEventName);
-        AppSettings settings = new()
+        AppSettings settings = await _settingsStore.UpdateAsync(current =>
         {
-            HolyricsBaseUrl = string.IsNullOrWhiteSpace(normalizedUrl) ? (HolyricsUrl ?? string.Empty).Trim() : normalizedUrl,
-            HolyricsToken = cleanToken,
-            DefaultBibleVersion = SelectedBibleVersion,
-            AudioDeviceName = SelectedAudioSource,
-            StartInShadowMode = ShadowMode,
-            Theme = SelectedTheme,
-            EnableAuditLogging = EnableAuditLogging,
-            AuditLogRetentionDays = AuditLogRetentionDays,
-            AuditLogDirectory = AuditLogDirectory.Trim(),
-            ActiveEventId = _auditRecorder.ActiveEventId,
-            ActiveEventName = _auditRecorder.ActiveEventName
-        };
-        await _settingsStore.SaveAsync(settings);
+            current.HolyricsBaseUrl = string.IsNullOrWhiteSpace(normalizedUrl) ? (HolyricsUrl ?? string.Empty).Trim() : normalizedUrl;
+            current.HolyricsToken = cleanToken;
+            current.DefaultBibleVersion = SelectedBibleVersion;
+            current.AudioDeviceName = SelectedAudioSource;
+            current.StartInShadowMode = true;
+            current.Theme = SelectedTheme;
+            ApplyAuditSettings(current);
+        });
         _auditStore.SetStorageDirectory(settings.AuditLogDirectory);
+        await _auditStore.MigrateLegacyLogsAsync();
         RaisePropertyChanged(nameof(AuditStoragePath));
         HolyricsUrl = settings.HolyricsBaseUrl;
         HolyricsToken = settings.HolyricsToken;
         _holyrics.Configure(settings.HolyricsBaseUrl, settings.HolyricsToken);
-        SetupMessage = "Configurações salvas localmente ✓";
+        SetupMessage = _settingsStore.LastWarning is { } warning
+            ? $"Configurações salvas. {warning}"
+            : "Configurações salvas localmente ✓";
         if (!string.IsNullOrWhiteSpace(settings.HolyricsBaseUrl) && !string.IsNullOrWhiteSpace(settings.HolyricsToken))
         {
             StartHolyricsPolling();
@@ -103,26 +111,20 @@ public sealed partial class MainWindowViewModel
         }
     }
 
+    private void ApplyAuditSettings(AppSettings settings)
+    {
+        settings.EnableAuditLogging = EnableAuditLogging;
+        settings.AuditLogRetentionDays = AuditLogRetentionDays;
+        settings.AuditLogDirectory = AuditLogDirectory.Trim();
+        settings.ActiveEventId = _auditRecorder.ActiveEventId;
+        settings.ActiveEventName = _auditRecorder.ActiveEventName;
+    }
+
     private async Task PersistAuditSettingsOnlyAsync()
     {
         try
         {
-            AppSettings current = await _settingsStore.LoadAsync();
-            AppSettings updated = new()
-            {
-                HolyricsBaseUrl = current.HolyricsBaseUrl,
-                HolyricsToken = current.HolyricsToken,
-                DefaultBibleVersion = current.DefaultBibleVersion,
-                AudioDeviceName = current.AudioDeviceName,
-                StartInShadowMode = current.StartInShadowMode,
-                Theme = current.Theme,
-                EnableAuditLogging = EnableAuditLogging,
-                AuditLogRetentionDays = AuditLogRetentionDays,
-                AuditLogDirectory = AuditLogDirectory.Trim(),
-                ActiveEventId = _auditRecorder.ActiveEventId,
-                ActiveEventName = _auditRecorder.ActiveEventName
-            };
-            await _settingsStore.SaveAsync(updated);
+            await _settingsStore.UpdateAsync(ApplyAuditSettings);
         }
         catch
         {
@@ -287,8 +289,17 @@ public sealed partial class MainWindowViewModel
 
         try
         {
-            string name = _selectedReportEvent.EventName;
-            await _auditStore.DeleteEventAsync(_selectedReportEvent.EventId);
+            EventLogSummary target = _selectedReportEvent;
+            string name = target.EventName;
+            if (!await ConfirmDestructiveAsync(
+                "Apagar evento",
+                $"Apagar o log e as avaliações de “{name}”? Não é possível desfazer.",
+                "Apagar"))
+            {
+                return;
+            }
+
+            await _auditStore.DeleteEventAsync(target.EventId);
             AuditReportStatusMessage = $"Evento “{name}” removido do disco local.";
             await RefreshAuditEventsAsync();
             await RefreshTransitionMemoryStatsAsync();
@@ -299,12 +310,37 @@ public sealed partial class MainWindowViewModel
         }
     }
 
+    private async Task DeleteAllEventsAsync()
+    {
+        try
+        {
+            if (!await ConfirmDestructiveAsync(
+                "Limpar todos os logs",
+                $"Apagar todos os logs de eventos do LyricMind em {AuditStoragePath}? Não é possível desfazer.",
+                "Apagar todos"))
+            {
+                return;
+            }
+
+            int removed = await _auditStore.DeleteAllEventsAsync();
+            await RefreshAuditEventsAsync();
+            AuditReportStatusMessage = removed > 0
+                ? $"{removed} arquivo(s) de log removido(s) da pasta local."
+                : "Nenhum arquivo de log encontrado para remover.";
+        }
+        catch (Exception ex)
+        {
+            AuditReportStatusMessage = $"Erro ao limpar logs: {SanitizeForUi(ex.Message)}";
+        }
+    }
+
     private async Task ApplyAuditLogDirectoryAsync()
     {
         try
         {
             string trimmed = AuditLogDirectory.Trim();
             _auditStore.SetStorageDirectory(trimmed);
+            await _auditStore.MigrateLegacyLogsAsync();
             AuditLogDirectory = trimmed;
             RaisePropertyChanged(nameof(AuditStoragePath));
             await PersistAuditSettingsOnlyAsync();
@@ -359,6 +395,14 @@ public sealed partial class MainWindowViewModel
     {
         try
         {
+            if (!await ConfirmDestructiveAsync(
+                "Limpar aprendizado",
+                "Apagar as transições aprendidas de todas as músicas? Não é possível desfazer.",
+                "Apagar tudo"))
+            {
+                return;
+            }
+
             await _transitionStore.ClearAllAsync();
             _runner.Tracker?.SetTransitionPriors(null);
             await RefreshTransitionMemoryStatsAsync();

@@ -20,10 +20,11 @@ O **LyricMind** escuta o áudio do culto em tempo real (microfone, interface USB
 
 ### Principais recursos implementados
 
-- **Operação limpa e unificada (`Culto | Setup`):** a aba **Culto** unifica **Louvor** e **Palavra** em um único palco estável (alternando suavemente entre os modos na lateral esquerda sem pular de tela), enquanto ensaios, música demo e `Replay WAV` ficam isolados em **Setup → Testes & Simulação** com monitor próprio em tempo real.
+- **Operação limpa e unificada (`Culto | Setup`):** a aba **Culto** unifica **Louvor** e **Palavra** em um único palco estável (alternando suavemente entre os modos na lateral esquerda sem pular de tela), enquanto ensaios, música demo e player de áudios de teste ficam isolados em **Setup → Testes & Simulação** com monitor próprio em tempo real.
 - **Controle global no topo:** botão único **`● Ativar Áudio`** (válido para todo o app), switch compacto **Claro/Escuro** (padrão seguindo o sistema operacional), status do **Holyrics**, **`SHADOW MODE`** e **Kill-Switch (`Espaço`)**.
 - **Louvor inteligente (similaridade fuzzy + retorno em 2 palavras + recuperação F9 + aprendizado SQLite):**
   - Sincronização automática em 2 níveis da música ativa no Holyrics (`GetCurrentPresentation`, a cada 2,5 s) + busca manual estilo Holyrics (`SearchLyrics` + `GetSong` + `ShowLyrics`) e **Repertório da Sessão**.
+  - **Busca automática pelo áudio:** em Louvor, quando o canto não combina com a música carregada, pesquisa trechos da transcrição no Holyrics, confere com a letra completa e abre a música encontrada no slide atual (em `SHADOW`, só carrega localmente). Em caso de dúvida entre músicas, mostra as opções para o operador.
   - Alinhamento tolerante a palavras trocadas/ausentes pelo STT, antecipação inteligente (padrão) e **Modo Exato**, via expressa de retorno em **2 palavras fortes únicas** (para Refrão/Ponte/Início/Final ou rotas aprendidas), proteção contra oscilação (`4 → 5 → 4`) e saltos espúrios (`3 → 13`), rollback em falha HTTP e **F9 automático** tanto em pausas instrumentais quanto em **descompasso (~3,8 s)** com **busca global** (posiciona no slide correto antes de reexibir o texto).
   - **Banco SQLite embarcado (`lyricmind.db`):** aprende gradualmente as transições reais da igreja (com teto de `+6%`, decaimento de 45 dias, autocorreção imediata quando o operador corrige em `< 4 s`, vínculo à assinatura estrutural dos slides, isolamento total de testes/demo e botão de reset no Setup).
 - **Palavra completa (voz + busca manual estilo Holyrics):**
@@ -48,8 +49,8 @@ O **LyricMind** escuta o áudio do culto em tempo real (microfone, interface USB
 | **Roteamento Louvor ↔ Palavra (`ServiceModeRouter`)** | ✅ Testado (unitário) | Troca automática com epoch anti-corrida, `ShowLyrics` para reabertura da música retida e respeito a `SHADOW`/Pausa. |
 | **Palavra (Parser + Comandos de Voz + Busca Manual + Versão)** | ✅ Testado (unitário) | 66 livros, busca estilo Holyrics, navegação por voz com guardas, consulta separada Bíblia Livre (CC BY 3.0 BR) e detector de versão. |
 | **Auditoria Local & Relatório Pós-Culto (`JsonlEventAuditStore`)** | ✅ Testado (unitário) | NDJSON local opt-in por culto/evento, retenção configurável (padrão 30 dias), sanitização de segredos e assertividade por julgamento humano. |
-| **Integração HTTP Holyrics (`HolyricsClient`)** | 🟡 Parcial (testado com mocks + leitura real) | `GetCurrentPresentation`, `GetSong`, `SearchLyrics`, `ShowLyrics`, `ActionNext/Previous/GoToIndex`, `SetF9`, `ShowVerse`. *`ShowLyrics` e apresentações com lacunas em `slide_number` ainda requerem validação em uso ao vivo na cabine.* |
-| **Identificação automática de música não aberta pelo canto** | ⏳ Próxima etapa | Busca manual via `SearchLyrics` já está integrada em Louvor; descoberta totalmente autônoma pelo canto (e estudo de cadência/canal do regente) em fase de planejamento. |
+| **Integração HTTP Holyrics (`HolyricsClient`)** | 🟡 Parcial (testado com mocks + leitura real) | `GetCurrentPresentation`, `GetSong`, `SearchLyrics`, `ShowLyrics`, `ActionNext/Previous/GoToIndex`, `GetF9`, `SetF9`, `ShowVerse`. *`ShowLyrics` e apresentações com lacunas em `slide_number` ainda requerem validação em uso ao vivo na cabine.* |
+| **Identificação automática de música não aberta pelo canto** | 🟡 Implementado (falta validar com áudio e Holyrics reais) | `SongDiscoveryService` ligado à transcrição em Louvor: `SearchLyrics` + `GetSong` + conferência da letra + `ShowLyrics`. Não atua em Palavra. Estudo de cadência/canal do regente em planejamento. |
 | **Provedores STT em nuvem (`Groq`, `Deepgram`) e outros projetores** | ⏳ Planejado | Contratos plugáveis prontos (`ISttProvider`, `IProjectionController`); implementação ativa hoje é `Whisper.net Local` + `HolyricsClient`. |
 
 ---
@@ -66,7 +67,7 @@ O LyricMind é **100% nativo em .NET 10** (sem Python, sem Docker e sem servidor
 | **`SoundFlow 1.4.2` (CoreAudio / WASAPI)** | Captura nativa de áudio 16 kHz mono em baixa latência | Ler diretamente qualquer interface real do computador (mesa USB, microfone ou **NDI Virtual Input** vindo do vMix) sem drivers virtuais extras ou sobrecarga de CPU. |
 | **`SQLite` embarcado (`Microsoft.Data.Sqlite 10.0.16` + `e_sqlite3 2.1.14`)** | Banco de dados local em arquivo único (`%AppData%/LyricMind/lyricmind.db`, modo WAL, permissão `0600`) | Persistir de forma transacional (segura contra queda de energia) a **memória de aprendizado de transições por música** — acelerando retornos frequentes da igreja (Refrão, Ponte, Início, Final) com teto `+6%`, decaimento de 45 dias e autocorreção imediata. |
 | **Base embutida `Bíblia Livre (porbr2018)`** | Catálogo compactado `data/bibles/consultation/porbr2018_biblia_livre.json.gz` (31.101 versículos, CC BY 3.0 BR) | Fornecer **texto auxiliar de consulta** claramente identificado, rastrear a leitura falada do pastor para o **auto-avanço com F9** e garantir a **contagem estrutural de versículos por capítulo** (impedindo fabricar versículos inexistentes) mesmo sem catálogos JSON proprietários instalados. |
-| **Arquivos locais `JSON` / `NDJSON`** | `settings.json` (escrita atômica `0600`) e logs `<eventId>.jsonl` / `.eval.json` (pasta configurável no Setup) | Manter configurações leves e **logs de auditoria pós-culto separados do banco interno**, fáceis de inspecionar, fazer backup ou apagar sem misturar dados temporários de log com a inteligência do SQLite. |
+| **Arquivos locais `JSON` / `NDJSON`** | `settings.json` (escrita atômica `0600`) e logs `<eventId>.jsonl` / `.eval.json` (pasta configurável no Setup; em pasta personalizada, sempre na subpasta `LyricMind-Logs`) | Manter configurações leves e **logs de auditoria pós-culto separados do banco interno**, fáceis de inspecionar, fazer backup ou apagar sem misturar dados temporários de log com a inteligência do SQLite. |
 
 ---
 
@@ -94,8 +95,9 @@ dotnet run --project src/AgenteMultimidia.Desktop/AgenteMultimidia.Desktop.cspro
 dotnet run --project src/AgenteMultimidia.Desktop/AgenteMultimidia.Desktop.csproj -- --diag
 
 # 4. Empacotar e assinar como .app no macOS
-bash scripts/build_mac_app.sh
-open dist/LyricMind.app
+bash scripts/setup_mac_signing.sh        # só na 1ª vez: assinatura fixa, mantém as permissões entre compilações
+bash scripts/build_mac_app.sh --install  # instala em /Applications (sem --install, grava em dist/)
+open /Applications/LyricMind.app
 ```
 
 > **Permissões no macOS:** autorize **Microfone** e **Rede Local** para o **LyricMind** em *Ajustes do Sistema → Privacidade e Segurança*.
@@ -109,7 +111,7 @@ open dist/LyricMind.app
    - Preencha URL (`http://<IP>:<PORTA>`) e Token do **Holyrics API Server**, clique em **Testar Conexão** e **Salvar** (veja [docs/guia_conexao_holyrics.md](docs/guia_conexao_holyrics.md)).
    - Com a conexão salva, o LyricMind sincroniza automaticamente a música ativa do Holyrics a cada 2,5 s.
 2. **Teste com segurança em `Setup → Testes & Simulação`:**
-   - Use **Replay WAV** (detecta automaticamente arquivos `.wav` em `data/audio/`) ou **Simular Texto** acompanhando STT, slides e detecção bíblica no próprio monitor da aba de testes.
+   - Use o **player de áudio** (botão **Adicionar áudio**: WAV, MP3 e FLAC, e também M4A/AAC/AIFF no Mac; com pausa, saltos de 10 s e linha do tempo) ou **Simular Texto** acompanhando STT, slides e detecção bíblica no próprio monitor da aba de testes.
 3. **Opere na aba `Culto`:**
    - Comece em **`SHADOW MODE`** (amarelo — zero comandos de escrita ao Holyrics) e ative o áudio pelo botão **`● Ativar Áudio`** no topo.
    - O palco alterna automaticamente entre **Louvor** e **Palavra** conforme o áudio (ou por clique no seletor lateral), mantendo controles de repertório, slides, versão bíblica e busca sempre visíveis.
@@ -144,6 +146,8 @@ open dist/LyricMind.app
 - **`SHADOW MODE` por padrão**, trava que impede ativar `AO VIVO` sem o Holyrics conectado, atalho protegido `Cmd/Ctrl+Shift+S` e **Kill-Switch (`Espaço`)** imediato.
 - **Proteção de rede local (LAN da Igreja):** conexões `http://` são permitidas apenas para endereços locais/privados da cabine (`localhost`, `192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`, VPN/Tailscale `100.64.x.x` e `.local`), bloqueando envio acidental do token em texto aberto para IPs públicos da internet.
 - **Processamento 100% local:** nenhum áudio é gravado em disco nem enviado para nuvem/terceiros; configurações e logs locais recebem permissões restritas (`0600`/`0700` em macOS/Linux) e escrita atômica.
+- **Token no cofre do sistema:** o token do Holyrics fica no Keychain (macOS) ou protegido por DPAPI (Windows), não no `settings.json` (detalhes em [SECURITY.md](SECURITY.md)).
+- **Limpeza de logs restrita:** a retenção e os botões de limpeza só apagam arquivos reconhecidos como logs do LyricMind.
 - **Logs opt-in sanitizados:** tokens, credenciais de URL, `Bearer` e chaves são mascarados automaticamente antes de exibir erros ou gravar qualquer NDJSON local.
 
 ---

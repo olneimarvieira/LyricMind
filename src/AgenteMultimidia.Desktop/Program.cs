@@ -98,10 +98,13 @@ internal static class Program
                 string prompt = GetArgValue(args, "--prompt") ?? DefaultDiagPrompt;
 
                 using CancellationTokenSource cts = new(TimeSpan.FromSeconds(15));
-                await session.RunWavFileAsync(
-                    wav,
-                    startSeconds: startSec,
-                    durationSeconds: durationSec,
+                float[] samples = await AudioFileLibrary.LoadAsync(wav, cts.Token);
+                int first = (int)Math.Clamp(startSec * AudioFileLibrary.SampleRate, 0, samples.Length);
+                int last = durationSec > 0
+                    ? (int)Math.Clamp(first + (durationSec * AudioFileLibrary.SampleRate), first, samples.Length)
+                    : samples.Length;
+                await session.RunReplayAsync(
+                    new AudioReplay(samples[first..last]),
                     promptText: prompt,
                     onEvent: ev =>
                     {

@@ -69,7 +69,7 @@ public sealed record Song(string Id, string Title, string Artist = "", IReadOnly
     public IReadOnlyList<Slide> Items { get; } = Slides ?? [];
 }
 
-public sealed record TranscriptChunk(string Text, double TimestampSeconds, bool IsFinal = false, double Confidence = 1.0);
+public sealed record TranscriptChunk(string Text, double TimestampSeconds, bool IsFinal = false, double Confidence = 1.0, WindowTrace? Trace = null);
 
 public sealed record AlignmentDecision(
     AlignmentAction Action,
@@ -77,7 +77,11 @@ public sealed record AlignmentDecision(
     int TargetIndex,
     double Confidence,
     string Reason,
-    IReadOnlyDictionary<int, double>? Scores = null);
+    IReadOnlyDictionary<int, double>? Scores = null)
+{
+    /// <summary>A troca foi segurada por estar logo após outra.</summary>
+    public bool IsCooldownHold { get; init; }
+}
 
 public sealed record MatchCandidate(Song Song, double Score, int MatchedSlideIndex);
 

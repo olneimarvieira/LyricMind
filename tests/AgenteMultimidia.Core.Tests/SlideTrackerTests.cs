@@ -470,4 +470,37 @@ public sealed class SlideTrackerTests
         Assert.Equal(0, fastBackMidWindow.TargetIndex);
         Assert.Contains("Retorno rápido", fastBackMidWindow.Reason);
     }
+
+    [Theory]
+    [InlineData("rios correm", 1)]
+    [InlineData("nossa voz rios correm pelo", 1)]
+    [InlineData("rios profundos", 0)]
+    [InlineData("minha casa", 0)]
+    public void NextSlide_IsAcceptedByItsFirstTwoWords(string heard, int expected)
+    {
+        Song song = new("1", "Teste", "",
+        [
+            new Slide(0, "ao romper da nova aurora ergue se a nossa voz"),
+            new Slide(1, "rios correm pelo vale onde a sede terminou"),
+            new Slide(2, "minha casa se alegra porque vieste morar")
+        ]);
+        SlideTracker tracker = new(song, new SlideTrackerOptions { EnableAnticipation = true });
+
+        Assert.Equal(expected, tracker.Update(new TranscriptChunk(heard, 10.0)).TargetIndex);
+    }
+
+    [Fact]
+    public void NextSlideFirstWords_DoNotAdvance_WhenTheyBelongToCurrentSlide()
+    {
+        Song song = new("1", "Teste", "",
+        [
+            new Slide(0, "rios correm pelo vale e trazem nova esperanca"),
+            new Slide(1, "rios correm sem parar ate encontrar o mar")
+        ]);
+        SlideTracker tracker = new(song, new SlideTrackerOptions { EnableAnticipation = true });
+
+        Assert.DoesNotContain("Primeiras palavras", tracker.Update(new TranscriptChunk("rios correm", 10.0)).Reason);
+        Assert.Equal(0, new SlideTracker(song, new SlideTrackerOptions { EnableAnticipation = true })
+            .Update(new TranscriptChunk("rios correm pelo", 10.0)).TargetIndex);
+    }
 }

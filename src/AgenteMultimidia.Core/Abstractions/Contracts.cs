@@ -29,6 +29,15 @@ public interface ISttProvider : IAsyncDisposable
 }
 
 /// <summary>
+/// Estado realmente exibido pelo software de projeção. Campos nulos indicam informação indisponível.
+/// </summary>
+public sealed record RemoteProjectionState(
+    string? PresentationId,
+    int? SlideIndex,
+    int? SlideCount,
+    bool? IsTextHidden);
+
+/// <summary>
 /// Contrato plugável para softwares de projeção (Holyrics v1; Spresenter/ProPresenter/OpenLP futuros).
 /// </summary>
 public interface IProjectionController
@@ -46,12 +55,36 @@ public interface IProjectionController
     Task ShowSongAsync(string songId, int? initialIndex = null, CancellationToken cancellationToken = default);
     Task ShowVerseAsync(BibleReference reference, CancellationToken cancellationToken = default);
     Task CreateSongAsync(Song song, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Lê o estado exibido no momento. Retorna <c>null</c> quando o controlador não oferece essa leitura.
+    /// </summary>
+    Task<RemoteProjectionState?> GetProjectionStateAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult<RemoteProjectionState?>(null);
+}
+
+/// <summary>
+/// Base de letras pesquisável, usada para descobrir qual música está sendo cantada. Somente leitura.
+/// </summary>
+public interface ISongLibrary
+{
+    /// <summary>
+    /// Pesquisa músicas por um trecho da letra. Os itens devolvidos podem vir sem slides.
+    /// </summary>
+    Task<IReadOnlyList<Song>> FindSongsByLyricsAsync(string snippet, CancellationToken cancellationToken = default);
+
+    Task<Song?> GetSongAsync(string songId, CancellationToken cancellationToken = default);
 }
 
 public interface ISettingsStore
 {
     Task<AppSettings> LoadAsync(CancellationToken cancellationToken = default);
     Task SaveAsync(AppSettings settings, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Lê, altera e grava sem que outra gravação aconteça no meio. Preserva os campos que <paramref name="change"/> não toca.
+    /// </summary>
+    Task<AppSettings> UpdateAsync(Action<AppSettings> change, CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -101,6 +134,7 @@ public interface IEventAuditStore
     Task SaveEvaluationAsync(string eventId, AuditEntryEvaluation evaluation, CancellationToken cancellationToken = default);
     Task<int> PruneExpiredEventsAsync(int retentionDays, CancellationToken cancellationToken = default);
     Task DeleteEventAsync(string eventId, CancellationToken cancellationToken = default);
+    Task<int> DeleteAllEventsAsync(CancellationToken cancellationToken = default);
 }
 
 public sealed record SongTransitionMemoryStats(

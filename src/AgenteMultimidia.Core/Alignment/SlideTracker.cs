@@ -36,7 +36,9 @@ public sealed record SlideTrackerState(
     double RecentlyLeftSeconds,
     int PendingJumpTarget,
     int PendingJumpHits,
-    string[] WindowSnapshot);
+    string[] WindowSnapshot,
+    int HeldWords,
+    bool LastChangeWasManual);
 
 /// <summary>
 /// Alinhador em tempo real para passagem automática de slides (P0).
@@ -52,18 +54,25 @@ public sealed class SlideTracker
         "aqui", "voce", "pelo", "pela", "onde", "quem", "qual", "porque"
     };
 
+    private const int MaxShortSlideWords = 6;
+
     private readonly Song _song;
     private readonly SlideTrackerOptions _options;
     private readonly Queue<string> _window = new();
     private readonly Dictionary<int, string[]> _slideTokens = [];
     private readonly List<SlideOpeningIndexEntry> _uniqueOpenings = [];
     private readonly Dictionary<(int From, int To), double> _learnedTransitionPriors = [];
+    private readonly int _titleSlideIndex;
     private double _lastChangeSeconds = -1e9;
     private double _lastChunkSeconds = -1e9;
     private int _recentlyLeftSlideIndex = -1;
     private double _recentlyLeftSeconds = -1e9;
     private int _pendingJumpTarget = -1;
     private int _pendingJumpHits;
+
+    // Últimas palavras de `_window` que chegaram durante o cooldown e ainda não passaram pela avaliação completa.
+    private int _heldWords;
+    private bool _lastChangeWasManual;
 
     public SlideTracker(Song song, SlideTrackerOptions? options = null, int startIndex = 0)
     {
@@ -76,16 +85,21 @@ public sealed class SlideTracker
         _song = song;
         _options = options ?? new SlideTrackerOptions();
         CurrentIndex = Math.Clamp(startIndex, 0, song.Items.Count - 1);
+        _titleSlideIndex = TitleSlide.FindIndex(song);
 
         foreach (Slide slide in song.Items)
         {
-            _slideTokens[slide.Index] = TextNormalizer.Tokenize(slide.Text);
+            _slideTokens[slide.Index] = TextNormalizer.Tokenize(SungText(slide));
         }
 
         BuildUniqueOpeningIndex();
     }
 
     public int CurrentIndex { get; private set; }
+
+    /// <summary>Há palavras ouvidas durante o cooldown à espera de <see cref="ReevaluateHeldWords"/>.</summary>
+    public bool HasHeldWords => _heldWords > 0;
+
     public Song Song => _song;
 
     /// <summary>
@@ -102,6 +116,12 @@ public sealed class SlideTracker
 
         foreach (((int from, int to), double bonus) in priors)
         {
+            // O que foi aprendido quando o título ainda era confundido com a letra não vale.
+            if (from == _titleSlideIndex || to == _titleSlideIndex)
+            {
+                continue;
+            }
+
             if (from >= 0 && from < _song.Items.Count && to >= 0 && to < _song.Items.Count && from != to)
             {
                 double clamped = Math.Clamp(bonus, 0.0, SongTransitionWeights.MaxLearnedBonus);
@@ -112,6 +132,9 @@ public sealed class SlideTracker
             }
         }
     }
+
+    // O slide que só traz o título não é cantado: sem letra, ele nunca vence o refrão que começa com o mesmo texto.
+    private string SungText(Slide slide) => slide.Index == _titleSlideIndex ? string.Empty : slide.Text;
 
     private double GetLearnedTransitionBonus(int fromIndex, int toIndex) =>
         _learnedTransitionPriors.TryGetValue((fromIndex, toIndex), out double bonus) ? bonus : 0.0;
@@ -125,7 +148,9 @@ public sealed class SlideTracker
             _recentlyLeftSeconds,
             _pendingJumpTarget,
             _pendingJumpHits,
-            [.. _window]);
+            [.. _window],
+            _heldWords,
+            _lastChangeWasManual);
 
     public void RestoreState(SlideTrackerState state)
     {
@@ -137,6 +162,8 @@ public sealed class SlideTracker
         _recentlyLeftSeconds = state.RecentlyLeftSeconds;
         _pendingJumpTarget = state.PendingJumpTarget;
         _pendingJumpHits = state.PendingJumpHits;
+        _heldWords = state.HeldWords;
+        _lastChangeWasManual = state.LastChangeWasManual;
         _window.Clear();
         foreach (string word in state.WindowSnapshot)
         {
@@ -158,12 +185,14 @@ public sealed class SlideTracker
         if (timestampSeconds.HasValue)
         {
             _lastChangeSeconds = timestampSeconds.Value;
+            _lastChangeWasManual = true;
         }
     }
 
     public void ResetWindow()
     {
         _window.Clear();
+        _heldWords = 0;
         ClearPendingJump();
     }
 
@@ -177,6 +206,7 @@ public sealed class SlideTracker
         _lastChunkSeconds = -1e9;
         _recentlyLeftSlideIndex = -1;
         _recentlyLeftSeconds = -1e9;
+        _heldWords = 0;
         ClearPendingJump();
     }
 
@@ -208,14 +238,13 @@ public sealed class SlideTracker
                 CurrentIndex,
                 CurrentIndex,
                 0.0,
-                "Em cooldown (eco do slide anterior ignorado)");
+                "Em cooldown (eco do slide anterior ignorado)") { IsCooldownHold = true };
         }
 
         bool withinOverlapWindow = _lastChunkSeconds > -1e8
             && (chunk.TimestampSeconds - _lastChunkSeconds) <= _options.WindowOverlapDedupeSeconds;
         int overlapCount = withinOverlapWindow ? ComputeWindowOverlap(incomingTokens) : 0;
         string[] freshTokens = overlapCount > 0 ? incomingTokens[overlapCount..] : incomingTokens;
-        bool hasFreshWords = freshTokens.Length > 0;
 
         foreach (string word in freshTokens)
         {
@@ -231,6 +260,15 @@ public sealed class SlideTracker
 
         if (inCooldown)
         {
+            _heldWords = Math.Min(_heldWords + freshTokens.Length, windowWords.Length);
+
+            // Se a troca anterior saiu atrasada, o cantor já pode estar entrando no próximo slide: avançar é permitido.
+            // Retornos e saltos esperam o fim do cooldown, e uma escolha manual do operador nunca é desfeita aqui.
+            if (!_lastChangeWasManual && TryAdvanceDuringCooldown(windowWords, chunk.TimestampSeconds) is { } advance)
+            {
+                return advance;
+            }
+
             double cooldownConfidence = windowWords.Length > 0
                 ? EvaluateCurrentSlideRawScore(windowWords)
                 : 0.0;
@@ -239,8 +277,122 @@ public sealed class SlideTracker
                 CurrentIndex,
                 CurrentIndex,
                 Math.Round(cooldownConfidence, 4),
-                "Em cooldown após troca recente");
+                "Em cooldown após troca recente") { IsCooldownHold = true };
         }
+
+        // O que chegou durante o cooldown também conta como evidência nova.
+        int unevaluated = Math.Min(_heldWords + freshTokens.Length, windowWords.Length);
+        _heldWords = 0;
+        return Evaluate(windowWords, windowWords[^unevaluated..], chunk.TimestampSeconds, isRecoverySearch);
+    }
+
+    /// <summary>
+    /// Reavalia, sem esperar palavras novas, o que foi ouvido durante o cooldown.
+    /// Devolve <c>null</c> quando não há nada retido, o cooldown ainda vale ou o trecho já ficou velho.
+    /// </summary>
+    public AlignmentDecision? ReevaluateHeldWords(double timestampSeconds)
+    {
+        if (_heldWords == 0
+            || timestampSeconds < _lastChunkSeconds
+            || (timestampSeconds - _lastChangeSeconds) < _options.CooldownSeconds)
+        {
+            return null;
+        }
+
+        string[] windowWords = [.. _window];
+        int held = Math.Min(_heldWords, windowWords.Length);
+        _heldWords = 0;
+        return (timestampSeconds - _lastChunkSeconds) > _options.WindowOverlapDedupeSeconds
+            ? null
+            : Evaluate(windowWords, windowWords[^held..], timestampSeconds, isRecoverySearch: false);
+    }
+
+    private AlignmentDecision? TryAdvanceDuringCooldown(string[] windowWords, double timestampSeconds)
+    {
+        if (CurrentIndex + 1 >= _song.Items.Count || _heldWords == 0 || windowWords.Length < 2)
+        {
+            return null;
+        }
+
+        string[] heldTokens = windowWords[^_heldWords..];
+        double opening = ComputeNextSlideOpeningScore(windowWords, heldTokens, out double currentConflict);
+        if (opening >= _options.NextOpeningAdvanceConfidence
+            && (opening - currentConflict) >= 0.20
+            && (opening - SimilarityToRecentlyLeftSlide(windowWords)) >= 0.20)
+        {
+            return CommitTransition(
+                AlignmentAction.Advance,
+                CurrentIndex + 1,
+                timestampSeconds,
+                Math.Round(opening, 4),
+                "Início do próximo slide detectado logo após a troca anterior");
+        }
+
+        if (_options.EnableAnticipation && MatchesNextSlideFirstWords(windowWords, heldTokens) is double firstWords and > 0.0)
+        {
+            return CommitTransition(
+                AlignmentAction.Advance,
+                CurrentIndex + 1,
+                timestampSeconds,
+                Math.Round(firstWords, 4),
+                "Primeiras palavras do próximo slide logo após a troca anterior");
+        }
+
+        // Só um slide muito curto pode ter sido cantado até o fim dentro do cooldown.
+        if (_slideTokens[CurrentIndex].Length <= MaxShortSlideWords
+            && EvaluateCurrentSlideRawScore(windowWords) >= 0.55
+            && SimilarityToRecentlyLeftSlide(windowWords) < 0.55)
+        {
+            double tail = ComputeTailMatchScore(windowWords, heldTokens, requireUniqueInSlide: true);
+            if (tail >= (_options.EnableAnticipation ? _options.AnticipationConfidence : 0.86))
+            {
+                return CommitTransition(
+                    AlignmentAction.Advance,
+                    CurrentIndex + 1,
+                    timestampSeconds,
+                    Math.Round(tail, 4),
+                    "Fim do slide curto concluído logo após a troca anterior");
+            }
+        }
+
+        // O trecho pode já ter passado das primeiras palavras do próximo slide. Aqui o viés de posição não conta.
+        SlideRanking ranking = ScoreSlides(windowWords, ignorePositionalBias: true);
+        double nextScore = ranking.RawScores[CurrentIndex + 1];
+
+        // Duas palavras só bastam quando são longas e batem quase exatamente.
+        double requiredScore = windowWords.Length >= 3 ? _options.ExactAdvanceConfidence
+            : windowWords.Sum(w => w.Length) >= 8 ? 0.95
+            : double.MaxValue;
+        if (nextScore >= requiredScore
+            && ranking.RawScores.All(s => s.Key == CurrentIndex + 1 || nextScore - s.Value >= 0.20))
+        {
+            return CommitTransition(
+                AlignmentAction.Advance,
+                CurrentIndex + 1,
+                timestampSeconds,
+                Math.Round(nextScore, 4),
+                "Próximo slide reconhecido logo após a troca anterior",
+                ranking.ClampedScores);
+        }
+
+        return null;
+    }
+
+    // Protege refrões repetidos: o eco do slide recém-deixado pode ser igual ao início do próximo.
+    private double SimilarityToRecentlyLeftSlide(string[] windowWords)
+    {
+        if (_recentlyLeftSlideIndex < 0 || _recentlyLeftSlideIndex >= _song.Items.Count)
+        {
+            return 0.0;
+        }
+
+        string tail = string.Join(' ', windowWords[^Math.Min(5, windowWords.Length)..]);
+        return TextNormalizer.PartialSimilarity(tail, SungText(_song.Items[_recentlyLeftSlideIndex]));
+    }
+
+    private AlignmentDecision Evaluate(string[] windowWords, string[] freshTokens, double timestampSeconds, bool isRecoverySearch)
+    {
+        bool hasFreshWords = freshTokens.Length > 0;
 
         // 1. Pontuação combinando cauda longa (8) e cauda curta (4), sem deixar Clamp(1.0) destruir desempates.
         //    Em modo de recuperação global (`isRecoverySearch`, quando o texto foi ocultado por descompasso F9),
@@ -272,7 +424,7 @@ public sealed class SlideTracker
                 return CommitTransition(
                     AlignmentAction.Jump,
                     ranking.BestIndex,
-                    chunk.TimestampSeconds,
+                    timestampSeconds,
                     ranking.BestClampedScore,
                     $"Recuperação global: slide {ranking.BestIndex + 1} reencontrado",
                     ranking.ClampedScores);
@@ -291,7 +443,7 @@ public sealed class SlideTracker
                 return CommitTransition(
                     AlignmentAction.Advance,
                     CurrentIndex + 1,
-                    chunk.TimestampSeconds,
+                    timestampSeconds,
                     Math.Round(antScore, 4),
                     $"Antecipação no fim do slide {CurrentIndex}",
                     ranking.ClampedScores);
@@ -305,7 +457,7 @@ public sealed class SlideTracker
                     return CommitTransition(
                         AlignmentAction.Advance,
                         CurrentIndex + 1,
-                        chunk.TimestampSeconds,
+                        timestampSeconds,
                         Math.Round(penultimateScore, 4),
                         $"Antecipação na cláusula final do slide {CurrentIndex}",
                         ranking.ClampedScores);
@@ -317,7 +469,7 @@ public sealed class SlideTracker
                     return CommitTransition(
                         AlignmentAction.Advance,
                         CurrentIndex + 1,
-                        chunk.TimestampSeconds,
+                        timestampSeconds,
                         Math.Round(fuzzyEnd, 4),
                         $"Fim do slide {CurrentIndex} concluído por similaridade",
                         ranking.ClampedScores);
@@ -337,7 +489,7 @@ public sealed class SlideTracker
                 return CommitTransition(
                     AlignmentAction.Advance,
                     CurrentIndex + 1,
-                    chunk.TimestampSeconds,
+                    timestampSeconds,
                     Math.Round(exactTail, 4),
                     $"Fim exato do slide {CurrentIndex} concluído",
                     ranking.ClampedScores);
@@ -349,7 +501,7 @@ public sealed class SlideTracker
                 return CommitTransition(
                     AlignmentAction.Advance,
                     CurrentIndex + 1,
-                    chunk.TimestampSeconds,
+                    timestampSeconds,
                     Math.Round(fuzzyEnd, 4),
                     $"Fim do slide {CurrentIndex} concluído por similaridade",
                     ranking.ClampedScores);
@@ -368,11 +520,25 @@ public sealed class SlideTracker
                 return CommitTransition(
                     AlignmentAction.Advance,
                     CurrentIndex + 1,
-                    chunk.TimestampSeconds,
+                    timestampSeconds,
                     Math.Round(nextOpening, 4),
                     "Início do próximo slide detectado por similaridade",
                     ranking.ClampedScores);
             }
+        }
+
+        // 2B'. O próximo slide é o destino presumido: bastam as duas primeiras palavras dele, no fim do que foi ouvido,
+        //      se elas não fizerem parte do slide atual nem do que acabou de sair.
+        if (hasNext && _options.EnableAnticipation && hasFreshWords
+            && MatchesNextSlideFirstWords(windowWords, freshTokens) is double firstWords and > 0.0)
+        {
+            return CommitTransition(
+                AlignmentAction.Advance,
+                CurrentIndex + 1,
+                timestampSeconds,
+                Math.Round(firstWords, 4),
+                "Primeiras palavras do próximo slide",
+                ranking.ClampedScores);
         }
 
         // 2C. Via expressa de retorno pelo início pré-indexado de slide anterior (`target < CurrentIndex`):
@@ -381,12 +547,12 @@ public sealed class SlideTracker
         //     Suporta aberturas únicas (2 palavras fortes em alvos estruturais/aprendidos, 3 palavras fortes ou 4 palavras)
         //     e, no modo antecipação, também refrões repetidos (voltando ao exemplar anterior mais próximo).
         if (hasFreshWords && windowWords.Length >= (_options.EnableAnticipation ? 2 : 3)
-            && TryMatchBackwardUniqueOpening(windowWords, freshTokens, chunk.TimestampSeconds, out int fastReturnTarget, out double fastReturnScore))
+            && TryMatchBackwardUniqueOpening(windowWords, freshTokens, timestampSeconds, out int fastReturnTarget, out double fastReturnScore))
         {
             return CommitTransition(
                 AlignmentAction.Jump,
                 fastReturnTarget,
-                chunk.TimestampSeconds,
+                timestampSeconds,
                 Math.Round(fastReturnScore, 4),
                 $"Retorno rápido pelo início do slide {fastReturnTarget}",
                 ranking.ClampedScores);
@@ -426,7 +592,7 @@ public sealed class SlideTracker
             return CommitTransition(
                 AlignmentAction.Advance,
                 ranking.BestIndex,
-                chunk.TimestampSeconds,
+                timestampSeconds,
                 ranking.BestClampedScore,
                 "Início do próximo slide detectado",
                 ranking.ClampedScores);
@@ -437,7 +603,7 @@ public sealed class SlideTracker
         //    - Protege contra retorno imediato ao slide recém-deixado em 1 único trecho.
         bool isRecentBackward = ranking.BestIndex == _recentlyLeftSlideIndex
             && _recentlyLeftSeconds > -1e8
-            && (chunk.TimestampSeconds - _recentlyLeftSeconds) < _options.RecentBackwardGuardSeconds;
+            && (timestampSeconds - _recentlyLeftSeconds) < _options.RecentBackwardGuardSeconds;
 
         double longMarginOverCurrent = ranking.BestLongRawScore - ranking.LongRawScores[CurrentIndex];
         double longMarginOverNext = hasNext
@@ -466,7 +632,7 @@ public sealed class SlideTracker
             return CommitTransition(
                 AlignmentAction.Jump,
                 ranking.BestIndex,
-                chunk.TimestampSeconds,
+                timestampSeconds,
                 ranking.BestClampedScore,
                 $"Pulo estrutural para o slide {ranking.BestIndex}",
                 ranking.ClampedScores);
@@ -492,7 +658,7 @@ public sealed class SlideTracker
                 return CommitTransition(
                     AlignmentAction.Jump,
                     ranking.BestIndex,
-                    chunk.TimestampSeconds,
+                    timestampSeconds,
                     ranking.BestClampedScore,
                     $"Pulo estrutural confirmado para o slide {ranking.BestIndex}",
                     ranking.ClampedScores);
@@ -530,7 +696,9 @@ public sealed class SlideTracker
         _recentlyLeftSeconds = timestampSeconds;
         CurrentIndex = targetIndex;
         _lastChangeSeconds = timestampSeconds;
+        _lastChangeWasManual = false;
         _window.Clear();
+        _heldWords = 0;
         ClearPendingJump();
 
         return new AlignmentDecision(
@@ -556,8 +724,8 @@ public sealed class SlideTracker
         }
 
         string sample = string.Join(' ', incomingTokens);
-        string prevText = _song.Items[_recentlyLeftSlideIndex].Text;
-        string currText = _song.Items[CurrentIndex].Text;
+        string prevText = SungText(_song.Items[_recentlyLeftSlideIndex]);
+        string currText = SungText(_song.Items[CurrentIndex]);
 
         if (string.IsNullOrWhiteSpace(prevText))
         {
@@ -649,12 +817,12 @@ public sealed class SlideTracker
         double best = 0.0;
         foreach (Slide slide in _song.Items)
         {
-            if (string.IsNullOrWhiteSpace(slide.Text))
+            if (string.IsNullOrWhiteSpace(SungText(slide)))
             {
                 continue;
             }
 
-            double score = TextNormalizer.PartialSimilarity(text, slide.Text);
+            double score = TextNormalizer.PartialSimilarity(text, SungText(slide));
             if (score > best)
             {
                 best = score;
@@ -666,7 +834,7 @@ public sealed class SlideTracker
 
     private double EvaluateCurrentSlideRawScore(string[] windowWords)
     {
-        string currText = _song.Items[CurrentIndex].Text;
+        string currText = SungText(_song.Items[CurrentIndex]);
         if (string.IsNullOrWhiteSpace(currText) || windowWords.Length == 0)
         {
             return 0.0;
@@ -954,7 +1122,7 @@ public sealed class SlideTracker
             return 0.0;
         }
 
-        string currentText = _song.Items[CurrentIndex].Text;
+        string currentText = SungText(_song.Items[CurrentIndex]);
         double bestOpening = 0.0;
         double bestConflict = 1.0;
 
@@ -992,6 +1160,41 @@ public sealed class SlideTracker
 
         currentSlideConflict = bestOpening > 0.0 ? bestConflict : 0.0;
         return bestOpening;
+    }
+
+    private double MatchesNextSlideFirstWords(string[] windowWords, string[] freshTokens)
+    {
+        string[] next = _slideTokens[CurrentIndex + 1];
+        if (next.Length < 2 || windowWords.Length < 2 || next[0].Length + next[1].Length < 7)
+        {
+            return 0.0;
+        }
+
+        ReadOnlySpan<string> opening = next.AsSpan(0, 2);
+        if (!FreshTokensTouchSpan(freshTokens, opening))
+        {
+            return 0.0;
+        }
+
+        // Aceita uma ou duas palavras cantadas depois das duas primeiras.
+        for (int start = windowWords.Length - 2; start >= Math.Max(0, windowWords.Length - 4); start--)
+        {
+            double first = TextNormalizer.TokenFuzzySimilarity(windowWords[start], opening[0]);
+            double second = TextNormalizer.TokenFuzzySimilarity(windowWords[start + 1], opening[1]);
+            if (Math.Min(first, second) < 0.85)
+            {
+                continue;
+            }
+
+            string heard = $"{windowWords[start]} {windowWords[start + 1]}";
+            if (TextNormalizer.PartialSimilarity(heard, SungText(_song.Items[CurrentIndex])) < 0.70
+                && SimilarityToRecentlyLeftSlide([windowWords[start], windowWords[start + 1]]) < 0.70)
+            {
+                return (first + second) / 2;
+            }
+        }
+
+        return 0.0;
     }
 
     private void BuildUniqueOpeningIndex()
@@ -1094,10 +1297,10 @@ public sealed class SlideTracker
                 {
                     // Exige unicidade estrita contra TODO o texto dos demais slides (exceto duplicata idêntica de refrão)
                     bool isIdenticalSlide = string.Equals(
-                        TextNormalizer.Normalize(_song.Items[idx].Text),
-                        TextNormalizer.Normalize(other.Text),
+                        TextNormalizer.Normalize(SungText(_song.Items[idx])),
+                        TextNormalizer.Normalize(SungText(other)),
                         StringComparison.Ordinal);
-                    if (!isIdenticalSlide && TextNormalizer.PartialSimilarity(short2Text, other.Text) >= 0.78)
+                    if (!isIdenticalSlide && TextNormalizer.PartialSimilarity(short2Text, SungText(other)) >= 0.78)
                     {
                         isShort2Unique = false;
                     }
@@ -1129,8 +1332,8 @@ public sealed class SlideTracker
             return false;
         }
 
-        string currentText = _song.Items[CurrentIndex].Text;
-        string? nextText = CurrentIndex + 1 < _song.Items.Count ? _song.Items[CurrentIndex + 1].Text : null;
+        string currentText = SungText(_song.Items[CurrentIndex]);
+        string? nextText = CurrentIndex + 1 < _song.Items.Count ? SungText(_song.Items[CurrentIndex + 1]) : null;
         string? recentTailText = null;
         if (_recentlyLeftSlideIndex >= 0
             && _recentlyLeftSlideIndex < _song.Items.Count
@@ -1221,7 +1424,7 @@ public sealed class SlideTracker
             bool isImmediateRecentBackwardFor2 = entry.SlideIndex == _recentlyLeftSlideIndex
                 && _recentlyLeftSeconds > -1e8
                 && (timestampSeconds - _recentlyLeftSeconds) < _options.RecentBackwardGuardSeconds;
-            bool isStructuralReturnTarget = entry.SlideIndex == 0
+            bool isStructuralReturnTarget = entry.SlideIndex == _titleSlideIndex + 1
                 || _song.Items[entry.SlideIndex].IsChorusLike
                 || (CurrentIndex == _song.Items.Count - 1 && entry.SlideIndex >= CurrentIndex - 2);
             double learnedBonus = GetLearnedTransitionBonus(CurrentIndex, entry.SlideIndex);
@@ -1569,7 +1772,7 @@ public sealed class SlideTracker
 
         foreach (Slide slide in _song.Items)
         {
-            if (string.IsNullOrWhiteSpace(slide.Text))
+            if (string.IsNullOrWhiteSpace(SungText(slide)))
             {
                 rawScores[slide.Index] = 0.0;
                 longRawScores[slide.Index] = 0.0;
@@ -1578,11 +1781,11 @@ public sealed class SlideTracker
                 continue;
             }
 
-            double longScore = TextNormalizer.PartialSimilarity(longText, slide.Text);
+            double longScore = TextNormalizer.PartialSimilarity(longText, SungText(slide));
             double baseScore = longScore;
             if (shortText is not null)
             {
-                double shortScore = TextNormalizer.PartialSimilarity(shortText, slide.Text);
+                double shortScore = TextNormalizer.PartialSimilarity(shortText, SungText(slide));
                 // Leve desconto de 0.03 na cauda curta para evitar falsos positivos em 3-4 palavras genéricas
                 baseScore = Math.Max(baseScore, shortScore - 0.03);
             }

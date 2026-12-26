@@ -6,7 +6,13 @@ APP_NAME="LyricMind"
 BUNDLE_ID="com.lyricmind.desktop"
 ICON_SRC="$ROOT_DIR/src/AgenteMultimidia.Desktop/Assets/app-icon-dock.png"
 BIN_DIR="$ROOT_DIR/src/AgenteMultimidia.Desktop/bin/Debug/net10.0"
-APP_DIR="${1:-$ROOT_DIR/dist/${APP_NAME}.app}"
+SIGN_IDENTITY="LyricMind Local Signing"
+# --install grava em /Applications: fora de Documentos, o macOS não pede acesso a essa pasta.
+if [[ "${1:-}" == "--install" ]]; then
+  APP_DIR="/Applications/${APP_NAME}.app"
+else
+  APP_DIR="${1:-$ROOT_DIR/dist/${APP_NAME}.app}"
+fi
 STAGE_DIR="/tmp/${APP_NAME}.stage.$$"
 STAGE_APP="$STAGE_DIR/${APP_NAME}.app"
 ICONSET_DIR="/tmp/${APP_NAME}.iconset.$$"
@@ -99,7 +105,17 @@ cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 xattr -cr "$STAGE_APP"
-codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$STAGE_APP"
+# Preferência: certificado da Apple (o Keychain reconhece a equipe e não pede a senha a cada build);
+# depois, o certificado local (mantém microfone e rede local, mas o Keychain pede a senha uma vez por build).
+SIGN_HASH="$(security find-identity -v -p codesigning | awk '/"Apple Development: / { print $2; exit }')"
+if [[ -z "$SIGN_HASH" ]]; then
+  SIGN_HASH="$(security find-identity -p codesigning | awk -v name="\"$SIGN_IDENTITY\"" 'index($0, name) { print $2; exit }')"
+fi
+if [[ -z "$SIGN_HASH" ]]; then
+  echo "Aviso: sem certificado local, o macOS pedirá as permissões a cada compilação (rode scripts/setup_mac_signing.sh)." >&2
+  SIGN_HASH="-"
+fi
+codesign --force --deep --sign "$SIGN_HASH" --identifier "$BUNDLE_ID" "$STAGE_APP"
 codesign --verify --deep --strict "$STAGE_APP"
 
 mkdir -p "$(dirname "$APP_DIR")"
@@ -114,4 +130,5 @@ if ! grep -q "Identifier=${BUNDLE_ID}" <<<"$SIGN_INFO" || grep -q "Info.plist=no
   exit 1
 fi
 
+grep -m1 -E "^Authority=|^Signature=adhoc" <<<"$SIGN_INFO" || true
 echo "Bundle criado e assinado com sucesso: $APP_DIR ($BUNDLE_ID)"

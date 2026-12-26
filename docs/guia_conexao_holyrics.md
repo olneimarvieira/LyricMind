@@ -21,6 +21,8 @@ O computador com o **Holyrics** e o computador com o **LyricMind** (macOS ou Win
 1. Na mesma janela do API Server, clique em **Tokens → Adicionar / Novo Token**.
 2. Dê um nome identificador (ex.: `LyricMind`).
 3. Libere as permissões de **leitura e controle de apresentação** (músicas, slides, `F9` e Bíblia).
+   - Inclua `GetF9` (leitura) além de `SetF9`: ao entrar **AO VIVO**, o LyricMind confere se o texto está oculto no Holyrics.
+   - Inclua `SearchLyrics`, `GetSong` e `ShowLyrics`: a busca de músicas (manual e pelo áudio) depende das três.
    - *Nota:* só habilite *Permissão Avançada de Script* se no futuro desejar usar cadastro automático de músicas (`CreateSong`), recurso que também requer *Holyrics Plan*.
 4. Copie o token gerado.
 

@@ -276,7 +276,7 @@ public sealed class BibleExperienceTests
         BibleProjectionResult paused = await runner.OnBibleVoiceCommandAsync("avança", 10.0, "ARA");
         Assert.Equal(BibleProjectionStatus.DetectedPaused, paused.Status);
         Assert.Equal("Romanos 6:11", runner.CurrentBibleReference?.Formatted);
-        Assert.Equal(3, handler.Calls.Count);
+        Assert.Equal(3, handler.Calls.Count(c => c.Url.Contains("ShowVerse", StringComparison.Ordinal)));
 
         // 5. Retoma em SHADOW MODE -> simula sem enviar HTTP
         runner.Resume();
@@ -284,13 +284,13 @@ public sealed class BibleExperienceTests
         BibleProjectionResult shadow = await runner.OnBibleVoiceCommandAsync("volta um versículo", 15.0, "ARA");
         Assert.Equal(BibleProjectionStatus.SimulatedShadow, shadow.Status);
         Assert.Equal("Romanos 6:10", runner.CurrentBibleReference?.Formatted);
-        Assert.Equal(3, handler.Calls.Count);
+        Assert.Equal(3, handler.Calls.Count(c => c.Url.Contains("ShowVerse", StringComparison.Ordinal)));
 
         // 6. Controle manual StepBibleVerseAsync atualiza CurrentBibleReference em SHADOW sem HTTP
         BibleProjectionResult manualStep = await runner.StepBibleVerseAsync(1, "ARA", timestampSeconds: 18.0);
         Assert.Equal(BibleProjectionStatus.SimulatedShadow, manualStep.Status);
         Assert.Equal("Romanos 6:11", runner.CurrentBibleReference?.Formatted);
-        Assert.Equal(3, handler.Calls.Count);
+        Assert.Equal(3, handler.Calls.Count(c => c.Url.Contains("ShowVerse", StringComparison.Ordinal)));
     }
 
     [Fact]

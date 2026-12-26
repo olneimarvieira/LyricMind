@@ -151,4 +151,44 @@ public sealed class BibleReferenceParserTests
         parser.Parse("Romanos 8:28", 10.0);
         Assert.Null(parser.Parse("Nesse capítulo 2 da nossa vida precisamos confiar", 12.0));
     }
+
+    [Theory]
+    [InlineData("meu filho Lucas 12 anos de idade")]
+    [InlineData("meu filho Lucas doze anos de idade")]
+    [InlineData("o Daniel 3 dias depois voltou")]
+    [InlineData("o pastor Marcos 2 vezes me ligou")]
+    [InlineData("o Lucas 12")]
+    [InlineData("a Ester 5 minutos depois chegou")]
+    [InlineData("o irmão João 3 filhos lindos")]
+    [InlineData("Pedro e João 2 homens simples")]
+    [InlineData("Judas 30 moedas de prata recebeu")]
+    [InlineData("Tiago 4 foi embora mais cedo")]
+    [InlineData("eu aprendi em Salmos 3 coisas importantes")]
+    public void Parse_IgnoresPeopleAndQuantitiesInSermon(string text)
+    {
+        BibleReferenceParser parser = new();
+        Assert.Null(parser.Parse(text, 1.0));
+        Assert.Null(parser.LastBook);
+    }
+
+    [Theory]
+    [InlineData("João 3", "João 3:1")]
+    [InlineData("abra comigo em João 3 por favor", "João 3:1")]
+    [InlineData("no evangelho de Lucas 12 Jesus conta uma parábola", "Lucas 12:1")]
+    [InlineData("no livro do profeta Daniel 3 vemos a fornalha", "Daniel 3:1")]
+    [InlineData("o Daniel capítulo 3 é impressionante", "Daniel 3:1")]
+    [InlineData("Lucas 12 a partir do versículo 5", "Lucas 12:1")]
+    [InlineData("Isaías 55 diz assim", "Isaías 55:1")]
+    [InlineData("o João 3:16 que todos conhecem", "João 3:16")]
+    [InlineData("Romanos 8 nos mostra a graça", "Romanos 8:1")]
+    [InlineData("Salmos 23 o Senhor é o meu pastor", "Salmos 23:1")]
+    [InlineData("João 14 caminho verdade e vida, versículo 6", "João 14:1")]
+    [InlineData("meu filho Lucas 12 anos leu Romanos 8:28", "Romanos 8:28")]
+    [InlineData("o Lucas 12 anos de idade, abram em Daniel 3", "Daniel 3:1")]
+    public void Parse_KeepsRealReferencesWithReadingSignals(string text, string expected)
+    {
+        BibleReference? result = new BibleReferenceParser().Parse(text, 1.0);
+        Assert.NotNull(result);
+        Assert.Equal(expected, $"{result.Book} {result.Chapter}:{result.VerseStart}");
+    }
 }

@@ -7,7 +7,13 @@ public enum AuditEventKind
     BibleReference,
     TextVisibility,
     ModeSwitch,
-    ControlState
+    ControlState,
+
+    /// <summary>Tempos de uma janela de áudio; fica no arquivo, fora da linha do tempo e das métricas do relatório.</summary>
+    WindowTrace,
+
+    /// <summary>Uma tentativa da busca automática de músicas, com ou sem resultado.</summary>
+    SongSearch
 }
 
 public enum AuditEventOrigin
@@ -71,7 +77,23 @@ public sealed record AuditLogEntry(
     string? BibleVersion = null,
     string? VoiceCommand = null,
     double? SimilarityScore = null,
-    string? Detail = null);
+    string? Detail = null,
+    WindowTiming? Timing = null);
+
+/// <summary>
+/// Tempos em milissegundos contados a partir do fim da janela de áudio (<see cref="AuditLogEntry.SessionSeconds"/>).
+/// </summary>
+/// <param name="Input">"texto", "repetido" (sem palavras novas), "sem_texto" ou "silencio" (nem chegou ao reconhecimento).</param>
+public sealed record WindowTiming(
+    string Input,
+    double WindowSeconds,
+    double? InferenceMs,
+    double? AsrReturnedMs,
+    double? DecidedMs,
+    double? SendStartedMs,
+    double? SendFinishedMs,
+    bool BlockedByCooldown,
+    bool SendFailed);
 
 public sealed record AuditEntryEvaluation(
     string EntryId,
@@ -139,6 +161,7 @@ public static class AuditReportCalculator
         IReadOnlyDictionary<string, AuditEntryEvaluation> evaluations,
         int skippedCorruptedLines = 0)
     {
+        entries = [.. entries.Where(e => e.Kind != AuditEventKind.WindowTrace)];
         int transcriptChunks = 0;
         int evaluableActions = 0;
         int autoActions = 0;

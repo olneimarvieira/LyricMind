@@ -1,4 +1,5 @@
 using AgenteMultimidia.Core.Abstractions;
+using AgenteMultimidia.Core.Discovery;
 using AgenteMultimidia.Core.Models;
 using AgenteMultimidia.Core.Orchestration;
 
@@ -126,6 +127,96 @@ public sealed class EventAuditRecorder
                 transcriptDelta: deltaText,
                 transcriptFull: fullText,
                 detail: latencyMs > 0 ? $"STT {latencyMs:0} ms" : null),
+            cancellationToken);
+    }
+
+    /// <summary>Registra o que a busca automática ouviu, pesquisou, comparou e concluiu.</summary>
+    public Task RecordSongSearchAsync(
+        string? correlationId,
+        string evidence,
+        SongDiscoveryResult result,
+        bool discarded,
+        double sessionSeconds,
+        bool shadowMode,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        string queries = result.Queries.Count == 0 ? "nenhuma" : string.Join(" | ", result.Queries);
+        string candidates = result.Candidates.Count == 0
+            ? "nenhuma"
+            : string.Join("; ", result.Candidates.Take(5).Select(c => $"{c.Song.Title} {c.Score * 100:0}%"));
+        return RecordSafeAsync(
+            CreateEntry(
+                correlationId,
+                AuditEventKind.SongSearch,
+                AuditEventOrigin.Automatic,
+                shadowMode,
+                AuditActionOutcome.Observed,
+                phase: "Worship",
+                sessionSeconds: sessionSeconds,
+                transcriptFull: evidence,
+                songTitle: result.Match?.Song.Title,
+                actionLabel: discarded ? $"{result.Status} (descartado)" : result.Status.ToString(),
+                detail: $"{result.Reason}. Pesquisas: {queries}. Comparadas: {candidates}."
+                    + (discarded ? " Descartado: a música, o modo ou a sessão mudou durante a busca." : string.Empty)),
+            cancellationToken);
+    }
+
+    /// <summary>Registra os tempos de uma janela de áudio, inclusive das que não geraram texto novo ou troca.</summary>
+    public Task RecordWindowTraceAsync(
+        string? correlationId,
+        WindowTrace trace,
+        string input,
+        string phase,
+        double windowEndSeconds,
+        double windowSeconds,
+        double inferenceMs,
+        string? fullText,
+        string? songTitle,
+        bool shadowMode,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(trace);
+        if (!IsEnabled)
+        {
+            return Task.CompletedTask;
+        }
+
+        AlignmentDecision? decision = trace.Decision;
+        bool changed = decision is not null && decision.Action != AlignmentAction.Hold;
+        AuditLogEntry entry = CreateEntry(
+            correlationId,
+            AuditEventKind.WindowTrace,
+            AuditEventOrigin.Automatic,
+            shadowMode,
+            trace.SendFailed ? AuditActionOutcome.Failed
+                : !changed ? AuditActionOutcome.Observed
+                : shadowMode ? AuditActionOutcome.SimulatedShadow
+                : AuditActionOutcome.SentUnconfirmed,
+            phase,
+            sessionSeconds: windowEndSeconds,
+            transcriptFull: fullText,
+            songTitle: songTitle,
+            fromSlideIndex: decision?.CurrentIndex,
+            toSlideIndex: decision?.TargetIndex,
+            actionLabel: decision?.Action.ToString(),
+            similarityScore: decision?.Confidence,
+            detail: decision?.Reason);
+
+        return RecordSafeAsync(
+            entry with
+            {
+                Timing = new WindowTiming(
+                    input,
+                    Math.Round(windowSeconds, 2),
+                    inferenceMs > 0 ? Math.Round(inferenceMs, 1) : null,
+                    trace.MillisecondsSinceCapture(trace.AsrReturnedAt),
+                    trace.MillisecondsSinceCapture(trace.DecidedAt),
+                    trace.MillisecondsSinceCapture(trace.SendStartedAt),
+                    trace.MillisecondsSinceCapture(trace.SendFinishedAt),
+                    decision?.IsCooldownHold ?? false,
+                    trace.SendFailed)
+            },
             cancellationToken);
     }
 

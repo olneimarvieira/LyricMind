@@ -7,17 +7,24 @@ namespace AgenteMultimidia.Infrastructure.Stt;
 /// </summary>
 public static class TranscriptDeltaExtractor
 {
-    private static readonly string[] Hallucinations =
+    private const int MaxSungWordsPerWindow = 20;
+
+    // Frases que ninguém canta nem prega: basta aparecerem no trecho.
+    private static readonly string[] HallucinatedPhrases =
     [
         "obrigado por assistir",
         "legendas pela comunidade",
         "inscreva se no canal",
         "amara org",
-        "subtitles by",
-        "tchau",
-        "musica",
-        "aplausos"
+        "a cidade no brasil",
+        "subtitles by"
     ];
+
+    // Palavras comuns em louvor e pregação: só são alucinação quando o trecho não tem mais nada ("[Música] [Música]").
+    private static readonly HashSet<string> HallucinatedWords = new(StringComparer.Ordinal)
+    {
+        "tchau", "musica", "aplausos", "e", "ai"
+    };
 
     public static bool IsHallucination(string? text)
     {
@@ -27,7 +34,7 @@ public static class TranscriptDeltaExtractor
             return true;
         }
 
-        foreach (string phrase in Hallucinations)
+        foreach (string phrase in HallucinatedPhrases)
         {
             if (normalized.Contains(phrase, StringComparison.Ordinal))
             {
@@ -35,7 +42,17 @@ public static class TranscriptDeltaExtractor
             }
         }
 
-        return false;
+        return TextNormalizer.Tokenize(normalized).All(HallucinatedWords.Contains);
+    }
+
+    /// <summary>
+    /// O Whisper travou repetindo o mesmo trecho: mais palavras do que cabem numa janela de 4 s, quase todas iguais.
+    /// </summary>
+    public static bool IsRepetitionLoop(string? text)
+    {
+        string[] tokens = TextNormalizer.Tokenize(text);
+        return tokens.Length > MaxSungWordsPerWindow
+            && tokens.Distinct(StringComparer.Ordinal).Count() * 2 <= tokens.Length;
     }
 
     public static string ExtractDelta(string previousText, string currentText)

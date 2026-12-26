@@ -1,7 +1,7 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using AgenteMultimidia.Core.Models;
 using AgenteMultimidia.Infrastructure.Audio;
 using AgenteMultimidia.Infrastructure.Persistence;
 using Whisper.net;
@@ -16,7 +16,9 @@ public sealed record NativeWhisperEvent(
     string? FullText = null,
     double TimestampSeconds = 0.0,
     double LatencyMs = 0.0,
-    double VuPercent = 0.0);
+    double VuPercent = 0.0,
+    double WindowSeconds = 0.0,
+    WindowTrace? Trace = null);
 
 /// <summary>
 /// Motor Whisper 100% nativo em C# (Whisper.net + Metal no Apple Silicon / CPU no Windows),
@@ -31,6 +33,8 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
     [GeneratedRegex(@"\[[^\]]+\]", RegexOptions.Compiled)]
     private static partial Regex SectionTagRegex();
 
+    // Uma transcrição por vez. O encerramento espera a atual: liberar o modelo em uso derruba o processo.
+    private readonly SemaphoreSlim _runGate = new(1, 1);
     private WhisperFactory? _factory;
     private string? _loadedModelPath;
     private bool _disposed;
@@ -136,6 +140,9 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
             }
         }
 
+        // App instalado fora do repositório (ex.: /Applications).
+        ScanDir(AudioFileLibrary.DefaultDirectory);
+
         return results;
     }
 
@@ -228,6 +235,34 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
         double stepSeconds = 0.85,
         CancellationToken cancellationToken = default)
     {
+        try
+        {
+            await _runGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            await RunMicrophoneCoreAsync(preferredDeviceName, promptProvider, onEvent, windowSeconds, stepSeconds, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _runGate.Release();
+        }
+    }
+
+    private async Task RunMicrophoneCoreAsync(
+        string? preferredDeviceName,
+        Func<string?> promptProvider,
+        Action<NativeWhisperEvent> onEvent,
+        double windowSeconds,
+        double stepSeconds,
+        CancellationToken cancellationToken)
+    {
         await EnsureModelLoadedAsync(onEvent, cancellationToken).ConfigureAwait(false);
         if (_factory is null)
         {
@@ -281,6 +316,8 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
                 nextTickSeconds = Math.Max(nextTickSeconds + stepSeconds, nowSec + 0.12);
 
                 int count = capture.CopyLatestWindow(windowBuffer, out float windowRms, out float recentRms);
+                long capturedAt = Stopwatch.GetTimestamp();
+                double heardSeconds = (double)count / SampleRate;
                 float effectiveRms = Math.Max(windowRms, recentRms);
 
                 if (!warnedNoSignal && nowSec >= 4.0 && capture.MaxObservedRms <= 0.000001f)
@@ -295,7 +332,7 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
                 {
                     // Janela inteira em silêncio: limpa `prevText` para permitir uma nova ordem idêntica intencional após pausa.
                     prevText = string.Empty;
-                    onEvent(new NativeWhisperEvent("silence", TimestampSeconds: nowSec));
+                    onEvent(new NativeWhisperEvent("silence", TimestampSeconds: nowSec, WindowSeconds: heardSeconds, Trace: new WindowTrace(capturedAt)));
                     continue;
                 }
 
@@ -310,6 +347,7 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
                 // Reutiliza `preparedFullBuffer` quando a janela de 4s já está cheia (99% do culto — zero alocação de 256 KB por ciclo!)
                 float[] slice = PrepareSamplesForWhisper(windowBuffer, preparedFullBuffer, count);
                 (string fullText, double latMs) = await TranscribeAsync(processor, slice, cancellationToken).ConfigureAwait(false);
+                WindowTrace trace = new(capturedAt, Stopwatch.GetTimestamp());
 
                 // Se a inferência demorou mais que o esperado, reajusta o próximo tick sem empilhar chamadas
                 double afterInferSec = clock.Elapsed.TotalSeconds;
@@ -322,7 +360,7 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
                 {
                     // Fala anterior já saiu completamente da janela de 4s: limpa `prevText` para não engolir repetição intencional.
                     prevText = string.Empty;
-                    onEvent(new NativeWhisperEvent("silence", TimestampSeconds: nowSec, LatencyMs: latMs));
+                    onEvent(new NativeWhisperEvent("silence", TimestampSeconds: nowSec, LatencyMs: latMs, WindowSeconds: heardSeconds, Trace: trace));
                     continue;
                 }
 
@@ -330,11 +368,11 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
                 prevText = fullText;
                 if (delta.Length > 0)
                 {
-                    onEvent(new NativeWhisperEvent("chunk", Text: delta, FullText: fullText, TimestampSeconds: nowSec, LatencyMs: latMs));
+                    onEvent(new NativeWhisperEvent("chunk", Text: delta, FullText: fullText, TimestampSeconds: nowSec, LatencyMs: latMs, WindowSeconds: heardSeconds, Trace: trace));
                 }
                 else
                 {
-                    onEvent(new NativeWhisperEvent("silence", TimestampSeconds: nowSec, LatencyMs: latMs));
+                    onEvent(new NativeWhisperEvent("silence", FullText: fullText, TimestampSeconds: nowSec, LatencyMs: latMs, WindowSeconds: heardSeconds, Trace: trace));
                 }
             }
         }
@@ -351,16 +389,45 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
         }
     }
 
-    public async Task RunWavFileAsync(
-        string wavPath,
-        double startSeconds,
-        double durationSeconds,
+    /// <summary>
+    /// Toca e transcreve um áudio de teste. Pausa e saltos feitos em <paramref name="replay"/> valem na hora;
+    /// termina no fim do áudio ou no cancelamento.
+    /// </summary>
+    public async Task RunReplayAsync(
+        AudioReplay replay,
         string? promptText,
         Action<NativeWhisperEvent> onEvent,
         double windowSeconds = 4.0,
         double stepSeconds = 1.2,
-        CancellationToken cancellationToken = default,
-        bool playAudio = true)
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await _runGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            await RunReplayCoreAsync(replay, promptText, onEvent, windowSeconds, stepSeconds, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _runGate.Release();
+        }
+    }
+
+    private async Task RunReplayCoreAsync(
+        AudioReplay replay,
+        string? promptText,
+        Action<NativeWhisperEvent> onEvent,
+        double windowSeconds,
+        double stepSeconds,
+        CancellationToken cancellationToken)
     {
         await EnsureModelLoadedAsync(onEvent, cancellationToken).ConfigureAwait(false);
         if (_factory is null)
@@ -368,99 +435,92 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
             return;
         }
 
-        (float[] samples, byte[] clipWavBytes) = ReadWavSlice16kMono(wavPath, startSeconds, durationSeconds);
-        double clipDuration = samples.Length / (double)SampleRate;
-        string tmpWav = Path.Combine(Path.GetTempPath(), $"lyricmind_play_{Guid.NewGuid():N}.wav");
-        await using (FileStream tmpStream = JsonSettingsStore.CreateRestrictiveFileStream(tmpWav))
-        {
-            await tmpStream.WriteAsync(clipWavBytes, cancellationToken).ConfigureAwait(false);
-            await tmpStream.FlushAsync(cancellationToken).ConfigureAwait(false);
-        }
+        await using WhisperProcessor processor = BuildProcessor(_factory, CleanPrompt(promptText));
+        using AudioReplayOutput output = new(replay);
+        onEvent(new NativeWhisperEvent("status", output.HasSound
+            ? "Tocando e transcrevendo o áudio de teste..."
+            : "Sem saída de som: transcrevendo o áudio de teste em silêncio..."));
 
-        Process? player = null;
-        using WhisperProcessor processor = BuildProcessor(_factory, CleanPrompt(promptText));
+        int windowSamples = (int)(SampleRate * windowSeconds);
+        double nextTick = 1.0;
+        double lastTick = 0.0;
+        int activeSeek = replay.SeekVersion;
+        string prevText = string.Empty;
 
         try
         {
-            if (playAudio && RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && File.Exists("/usr/bin/afplay"))
+            while (true)
             {
-                ProcessStartInfo afplayPsi = new()
+                cancellationToken.ThrowIfCancellationRequested();
+                bool ended = replay.HasEnded;
+                double played = replay.PlayedSeconds;
+
+                if (replay.SeekVersion != activeSeek)
                 {
-                    FileName = "/usr/bin/afplay",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                afplayPsi.ArgumentList.Add(tmpWav);
-                player = Process.Start(afplayPsi);
-            }
+                    activeSeek = replay.SeekVersion;
+                    prevText = string.Empty;
+                    nextTick = played + 1.0;
+                }
 
-            onEvent(new NativeWhisperEvent("status", $"Tocando culto real ({clipDuration:0}s) via Whisper.net nativo..."));
-            Stopwatch clock = Stopwatch.StartNew();
-            double nextTick = 1.6;
-            string prevText = string.Empty;
-            int winLen = (int)(SampleRate * windowSeconds);
-
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                double elapsed = playAudio ? clock.Elapsed.TotalSeconds : nextTick;
-                if (elapsed >= clipDuration + 0.4 || (player is not null && player.HasExited))
+                // No fim, transcreve uma última vez o trecho que ainda não foi ouvido.
+                bool finalPass = ended && played - lastTick > 0.3;
+                if (ended && !finalPass)
                 {
                     break;
                 }
 
-                if (playAudio && elapsed < nextTick)
+                if (!finalPass && (!replay.IsPlaying || played < nextTick))
                 {
-                    await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+                    if (!replay.IsPlaying)
+                    {
+                        onEvent(new NativeWhisperEvent("vu", VuPercent: 0.0));
+                    }
+
+                    await Task.Delay(40, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
 
-                int endIdx = Math.Min(samples.Length, (int)(elapsed * SampleRate));
-                int startIdx = Math.Max(0, endIdx - winLen);
-                int len = endIdx - startIdx;
-                if (len >= SampleRate)
+                lastTick = played;
+                float[] window = replay.CopyRecentWindow(windowSamples, out int windowSeek);
+                long capturedAt = Stopwatch.GetTimestamp();
+                double heardSeconds = (double)window.Length / SampleRate;
+                nextTick = played + stepSeconds;
+                if (windowSeek != activeSeek || window.Length < SampleRate)
                 {
-                    float[] window = samples[startIdx..endIdx];
-                    double sumSq = 0.0;
-                    for (int i = 0; i < window.Length; i++)
-                    {
-                        sumSq += window[i] * window[i];
-                    }
-
-                    float rms = (float)Math.Sqrt(sumSq / window.Length);
-                    onEvent(new NativeWhisperEvent("vu", VuPercent: ComputeVuPercent(rms)));
-
-                    if (rms >= SilenceRmsThreshold)
-                    {
-                        (string fullText, double latMs) = await TranscribeAsync(processor, window, cancellationToken).ConfigureAwait(false);
-                        if (!string.IsNullOrWhiteSpace(fullText))
-                        {
-                            string delta = TranscriptDeltaExtractor.ExtractDelta(prevText, fullText);
-                            prevText = fullText;
-                            if (delta.Length > 0)
-                            {
-                                onEvent(new NativeWhisperEvent("chunk", Text: delta, FullText: fullText, TimestampSeconds: elapsed, LatencyMs: latMs));
-                            }
-                            else
-                            {
-                                onEvent(new NativeWhisperEvent("silence", TimestampSeconds: elapsed, LatencyMs: latMs));
-                            }
-                        }
-                        else
-                        {
-                            prevText = string.Empty;
-                            onEvent(new NativeWhisperEvent("silence", TimestampSeconds: elapsed, LatencyMs: latMs));
-                        }
-                    }
-                    else
-                    {
-                        prevText = string.Empty;
-                        onEvent(new NativeWhisperEvent("silence", TimestampSeconds: elapsed));
-                    }
+                    continue;
                 }
 
-                nextTick = playAudio
-                    ? Math.Max(nextTick + stepSeconds, clock.Elapsed.TotalSeconds + 0.15)
-                    : nextTick + stepSeconds;
+                double sumSq = 0.0;
+                foreach (float sample in window)
+                {
+                    sumSq += sample * sample;
+                }
+
+                float rms = (float)Math.Sqrt(sumSq / window.Length);
+                onEvent(new NativeWhisperEvent("vu", VuPercent: ComputeVuPercent(rms)));
+                if (rms < SilenceRmsThreshold)
+                {
+                    prevText = string.Empty;
+                    onEvent(new NativeWhisperEvent("silence", TimestampSeconds: played, WindowSeconds: heardSeconds, Trace: new WindowTrace(capturedAt)));
+                    continue;
+                }
+
+                (string fullText, double latMs) = await TranscribeAsync(processor, window, cancellationToken).ConfigureAwait(false);
+                WindowTrace trace = new(capturedAt, Stopwatch.GetTimestamp());
+                if (replay.SeekVersion != activeSeek)
+                {
+                    // O operador saltou durante a transcrição: este texto é do trecho anterior.
+                    continue;
+                }
+
+                nextTick = Math.Max(nextTick, replay.PlayedSeconds + 0.15);
+                string delta = string.IsNullOrWhiteSpace(fullText)
+                    ? string.Empty
+                    : TranscriptDeltaExtractor.ExtractDelta(prevText, fullText);
+                prevText = fullText;
+                onEvent(delta.Length > 0
+                    ? new NativeWhisperEvent("chunk", Text: delta, FullText: fullText, TimestampSeconds: played, LatencyMs: latMs, WindowSeconds: heardSeconds, Trace: trace)
+                    : new NativeWhisperEvent("silence", FullText: fullText, TimestampSeconds: played, LatencyMs: latMs, WindowSeconds: heardSeconds, Trace: trace));
             }
 
             onEvent(new NativeWhisperEvent("done"));
@@ -471,32 +531,6 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
         }
         finally
         {
-            if (player is not null)
-            {
-                try
-                {
-                    if (!player.HasExited)
-                    {
-                        player.Kill(entireProcessTree: true);
-                    }
-
-                    player.Dispose();
-                }
-                catch
-                {
-                    // Ignora.
-                }
-            }
-
-            try
-            {
-                File.Delete(tmpWav);
-            }
-            catch
-            {
-                // Ignora.
-            }
-
             onEvent(new NativeWhisperEvent("vu", VuPercent: 0.0));
         }
     }
@@ -539,7 +573,9 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
     {
         WhisperProcessorBuilder builder = factory.CreateBuilder()
             .WithLanguage("pt")
-            .WithNoContext();
+            .WithNoContext()
+            // Sem novas tentativas em trecho difícil: elas levavam até 3 s e atrasavam as janelas seguintes.
+            .WithTemperatureInc(0f);
 
         if (!string.IsNullOrWhiteSpace(prompt))
         {
@@ -572,7 +608,8 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
             sb.Append(txt);
         }
 
-        return (sb.ToString().Trim(), sw.Elapsed.TotalMilliseconds);
+        string text = sb.ToString().Trim();
+        return (TranscriptDeltaExtractor.IsRepetitionLoop(text) ? string.Empty : text, sw.Elapsed.TotalMilliseconds);
     }
 
     private static string? CleanPrompt(string? raw)
@@ -587,80 +624,24 @@ public sealed partial class NativeWhisperSession : IAsyncDisposable
         return words.Length == 0 ? null : string.Join(' ', words.Take(100));
     }
 
-    private static (float[] Samples, byte[] ClipWavBytes) ReadWavSlice16kMono(string wavPath, double startSeconds, double durationSeconds)
-    {
-        byte[] all = File.ReadAllBytes(wavPath);
-        int pos = 12;
-        int dataOffset = -1;
-        int dataSize = 0;
-        while (pos + 8 <= all.Length)
-        {
-            string chunkId = Encoding.ASCII.GetString(all, pos, 4);
-            int chunkSize = BitConverter.ToInt32(all, pos + 4);
-            if (chunkId == "data")
-            {
-                dataOffset = pos + 8;
-                dataSize = Math.Min(chunkSize, all.Length - dataOffset);
-                break;
-            }
-
-            pos += 8 + chunkSize + (chunkSize & 1);
-        }
-
-        if (dataOffset < 0)
-        {
-            throw new InvalidDataException("Chunk 'data' não encontrado no WAV.");
-        }
-
-        int totalSamples = dataSize / 2;
-        int startSample = Math.Clamp((int)(startSeconds * SampleRate), 0, totalSamples);
-        int sliceSamples = durationSeconds > 0
-            ? Math.Min((int)(durationSeconds * SampleRate), totalSamples - startSample)
-            : totalSamples - startSample;
-
-        float[] floats = new float[sliceSamples];
-        int byteStart = dataOffset + (startSample * 2);
-        int byteLen = sliceSamples * 2;
-        for (int i = 0; i < sliceSamples; i++)
-        {
-            short s16 = BitConverter.ToInt16(all, byteStart + (i * 2));
-            floats[i] = s16 / 32768f;
-        }
-
-        // Reconstrói um WAV PCM16 mono 16 kHz válido para playback
-        byte[] wav = new byte[44 + byteLen];
-        using (MemoryStream ms = new(wav))
-        using (BinaryWriter bw = new(ms))
-        {
-            bw.Write("RIFF"u8);
-            bw.Write(36 + byteLen);
-            bw.Write("WAVE"u8);
-            bw.Write("fmt "u8);
-            bw.Write(16);
-            bw.Write((short)1);
-            bw.Write((short)1);
-            bw.Write(SampleRate);
-            bw.Write(SampleRate * 2);
-            bw.Write((short)2);
-            bw.Write((short)16);
-            bw.Write("data"u8);
-            bw.Write(byteLen);
-            bw.Write(all, byteStart, byteLen);
-        }
-
-        return (floats, wav);
-    }
-
-    public ValueTask DisposeAsync()
+    /// <summary>Cancele a sessão antes de chamar; espera a transcrição em andamento e só então libera o modelo.</summary>
+    public async ValueTask DisposeAsync()
     {
         if (_disposed)
         {
-            return ValueTask.CompletedTask;
+            return;
         }
 
         _disposed = true;
-        _factory?.Dispose();
-        _factory = null;
-        return ValueTask.CompletedTask;
+        await _runGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            _factory?.Dispose();
+            _factory = null;
+        }
+        finally
+        {
+            _runGate.Release();
+        }
     }
 }

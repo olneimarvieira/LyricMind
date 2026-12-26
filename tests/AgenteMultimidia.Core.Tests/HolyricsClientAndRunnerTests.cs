@@ -98,7 +98,8 @@ public sealed class HolyricsClientAndRunnerTests
         AlignmentDecision? dec = await runner.OnTranscriptAsync(new TranscriptChunk("abrimos o coracao", 5.0));
         Assert.NotNull(dec);
         Assert.Equal(AlignmentAction.Advance, dec.Action);
-        Assert.Contains("ActionNext", handler.Calls[0].Url, StringComparison.Ordinal);
+        Assert.Contains("ActionGoToIndex", handler.Calls[0].Url, StringComparison.Ordinal);
+        Assert.Equal("""{"index":1}""", handler.Calls[0].Body);
     }
 
     [Fact]
@@ -755,7 +756,7 @@ public sealed class HolyricsClientAndRunnerTests
         await Assert.ThrowsAsync<HttpRequestException>(() => t1);
         BibleProjectionResult second = await t2;
         Assert.Equal(BibleProjectionStatus.ProjectedLive, second.Status);
-        Assert.Equal(2, handler.Calls.Count);
+        Assert.Equal(2, handler.Calls.Count(c => c.Url.Contains("ShowVerse", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -834,7 +835,7 @@ public sealed class HolyricsClientAndRunnerTests
         Assert.Equal(ServicePhase.Worship, nextSlide.TargetPhase);
         Assert.False(nextSlide.RequiresManualSongOpenInHolyrics);
         Assert.Equal(2, handler.Calls.Count);
-        Assert.Contains("ActionNext", handler.Calls[1].Url, StringComparison.Ordinal);
+        Assert.Contains("ActionGoToIndex", handler.Calls[1].Url, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1282,29 +1283,29 @@ public sealed class HolyricsClientAndRunnerTests
     [Fact]
     public async Task Runner_RollsBackTrackerIndexAndHiddenStateOnSendFailure_PreservingLocalRemoteSyncAndRetry()
     {
-        int callCount = 0;
+        // Falham: 1ª troca de slide (HTTP 500), 1º SetF9 (HTTP 200 status=error) e 2ª troca, manual (HTTP 500).
+        int slideCalls = 0;
+        int f9Calls = 0;
         RecordingHandler handler = new()
         {
-            CustomResponder = _ =>
+            CustomResponder = request =>
             {
-                callCount++;
-                if (callCount <= 3)
+                string url = request.RequestUri!.AbsoluteUri;
+                if (url.Contains("ActionGoToIndex", StringComparison.Ordinal) && ++slideCalls <= 2)
                 {
-                    // 1: ActionNext falha (HTTP 500); 2: SetF9 falha (HTTP 200 status=error); 3: Manual GoToIndex falha (HTTP 500)
-                    return callCount == 2
-                        ? new HttpResponseMessage(HttpStatusCode.OK)
-                        {
-                            Content = new StringContent("""{"status":"error","error":"F9 denied"}""", Encoding.UTF8, "application/json")
-                        }
-                        : new HttpResponseMessage(HttpStatusCode.InternalServerError)
-                        {
-                            Content = new StringContent("""{"status":"error","error":"Server busy"}""", Encoding.UTF8, "application/json")
-                        };
+                    return new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                    {
+                        Content = new StringContent("""{"status":"error","error":"Server busy"}""", Encoding.UTF8, "application/json")
+                    };
                 }
 
+                bool failF9 = url.Contains("SetF9", StringComparison.Ordinal) && ++f9Calls == 1;
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new StringContent("""{"status":"ok"}""", Encoding.UTF8, "application/json")
+                    Content = new StringContent(
+                        failF9 ? """{"status":"error","error":"F9 denied"}""" : """{"status":"ok"}""",
+                        Encoding.UTF8,
+                        "application/json")
                 };
             }
         };
@@ -1316,7 +1317,7 @@ public sealed class HolyricsClientAndRunnerTests
             new Slide(1, "Brilha Tua luz aqui guia os passos até o fim", "Refrão")
         ]));
 
-        // 1. Falha no ActionNext -> lança exceção E restaura CurrentIndex para 0 (não diverge do Holyrics!)
+        // 1. Falha na troca de slide -> lança exceção E restaura CurrentIndex para 0 (não diverge do Holyrics!)
         await Assert.ThrowsAsync<HttpRequestException>(() =>
             runner.OnTranscriptAsync(new TranscriptChunk("com fe e gratidao abrimos o coracao", 2.0)));
         Assert.Equal(0, runner.Tracker!.CurrentIndex);
@@ -1334,8 +1335,8 @@ public sealed class HolyricsClientAndRunnerTests
         Assert.NotNull(retry);
         Assert.Equal(AlignmentAction.Advance, retry.Action);
         Assert.Equal(1, runner.Tracker.CurrentIndex);
-        Assert.Equal(4, handler.Calls.Count);
-        Assert.Contains("ActionNext", handler.Calls[3].Url, StringComparison.Ordinal);
+        Assert.Equal(3, slideCalls);
+        Assert.Contains("ActionGoToIndex", handler.Calls[^1].Url, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1415,12 +1416,11 @@ public sealed class HolyricsClientAndRunnerTests
             runner.OnTranscriptAsync(new TranscriptChunk("abrimos o salao", 12.0)));
         Assert.Equal(0, runner.Tracker.CurrentIndex); // Rollback preservou sincronia local/remota!
 
-        // Recuperação no próximo trecho (1 palavra confundida no início do próximo slide) -> avança com ActionNext!
+        // Recuperação no próximo trecho (1 palavra confundida no início do próximo slide) -> avança para o índice 1!
         AlignmentDecision? recovered = await runner.OnTranscriptAsync(new TranscriptChunk("brilha sua luz aqui", 14.0));
         Assert.NotNull(recovered);
         Assert.Equal(AlignmentAction.Advance, recovered.Action);
         Assert.Equal(1, runner.Tracker.CurrentIndex);
-        Assert.Equal(2, handler.Calls.Count);
-        Assert.Contains("ActionNext", handler.Calls[1].Url, StringComparison.Ordinal);
+        Assert.Equal(2, handler.Calls.Count(c => c.Url.Contains("ActionGoToIndex", StringComparison.Ordinal)));
     }
 }

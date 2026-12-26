@@ -35,7 +35,18 @@ public sealed class LiveProjectionRunner
     private readonly IBibleTextProvider? _bibleTextProvider;
     private readonly IBibleConsultationProvider? _bibleReadingFallbackProvider;
     private readonly ISongTransitionMemoryStore? _transitionMemoryStore;
-    private readonly SemaphoreSlim _bibleGate = new(1, 1);
+    // Serializa todo comando enviado ao controlador (automático, manual e F9), para que um rollback
+    // nunca desfaça uma ação mais recente do operador.
+    private readonly SemaphoreSlim _commandGate = new(1, 1);
+    private bool _needsRemoteResync;
+    private bool _isTextHiddenUnknown;
+
+    /// <summary>
+    /// <c>false</c> quando o F9 real não pôde ser lido (ex.: token sem a permissão GetF9).
+    /// </summary>
+    public bool IsTextHiddenKnown => !_isTextHiddenUnknown;
+
+    private bool _remoteIndexesReliable = true;
     private SlideTrackerOptions _options;
     private string? _lastAutoBibleKey;
     private double _lastAutoBibleProjectionSeconds = -1e9;
@@ -99,8 +110,13 @@ public sealed class LiveProjectionRunner
         }
     }
 
-    public IReadOnlyList<string> LoadSong(Song song, int startIndex = 0)
+    /// <param name="remoteIndexesReliable">
+    /// <c>false</c> quando os índices locais podem não coincidir com os do software de projeção (numeração com lacunas
+    /// ou letra obtida fora da apresentação): nesse caso o avanço simples usa "próximo slide" em vez de índice absoluto.
+    /// </param>
+    public IReadOnlyList<string> LoadSong(Song song, int startIndex = 0, bool remoteIndexesReliable = true)
     {
+        _remoteIndexesReliable = remoteIndexesReliable;
         Tracker = new SlideTracker(song, _options, startIndex);
         CurrentSongSignature = SongTransitionWeights.ComputeSongSignature(song);
         _lastVocalMatchSeconds = -1e9;
@@ -110,6 +126,17 @@ public sealed class LiveProjectionRunner
         _inLostSyncRecovery = false;
         _lastAutoTransition = null;
         return TextNormalizer.ExtractUniqueKeyterms(song.Items.Select(s => s.Text));
+    }
+
+    /// <summary>
+    /// Descarta a música carregada: sem ela, nenhum comando de slide é enviado.
+    /// </summary>
+    public void UnloadSong()
+    {
+        Tracker = null;
+        CurrentSongSignature = null;
+        _lastAutoTransition = null;
+        _inLostSyncRecovery = false;
     }
 
     /// <summary>
@@ -161,14 +188,29 @@ public sealed class LiveProjectionRunner
 
     public async Task SetTextHiddenAsync(bool hidden, CancellationToken cancellationToken = default)
     {
-        if (IsTextHidden == hidden)
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnsureRemoteStateKnownAsync(cancellationToken).ConfigureAwait(false);
+            await SetTextHiddenCoreAsync(hidden, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _commandGate.Release();
+        }
+    }
+
+    private async Task SetTextHiddenCoreAsync(bool hidden, CancellationToken cancellationToken)
+    {
+        if (IsTextHidden == hidden && !_isTextHiddenUnknown)
         {
             return;
         }
 
         // Só atualiza o estado local APÓS o envio ao controlador concluir com sucesso.
-        await _controller.SetTextHiddenAsync(hidden, cancellationToken).ConfigureAwait(false);
+        await SendCommandAsync(() => _controller.SetTextHiddenAsync(hidden, cancellationToken)).ConfigureAwait(false);
         IsTextHidden = hidden;
+        _isTextHiddenUnknown = false;
 
         // Se o operador revelou manualmente um versículo preparado em backstage, promove-o para leitura ativa.
         if (!hidden && ReadingTracker.IsStagedHidden)
@@ -178,7 +220,148 @@ public sealed class LiveProjectionRunner
         }
     }
 
-    public async Task OnSilenceTickAsync(double timestampSeconds, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Envia um comando ao controlador. Em timeout, queda de rede ou erro interno do servidor não há como saber
+    /// se ele chegou a ser executado: o próximo comando relê o estado real antes de agir.
+    /// Uma recusa explícita (4xx ou erro da API) não deixa dúvida e dispensa a releitura.
+    /// </summary>
+    private async Task SendCommandAsync(Func<Task> send)
+    {
+        try
+        {
+            await send().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            bool refused = ex is HttpRequestException { StatusCode: { } status } && (int)status < 500;
+            if (!refused && !_controller.ShadowMode)
+            {
+                _needsRemoteResync = true;
+            }
+
+            throw;
+        }
+    }
+
+    private async Task EnsureRemoteStateKnownAsync(CancellationToken cancellationToken)
+    {
+        if (!_needsRemoteResync || _controller.ShadowMode)
+        {
+            return;
+        }
+
+        RemoteProjectionState? state;
+        try
+        {
+            state = await _controller.GetProjectionStateAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode is not null)
+        {
+            // O servidor respondeu, mas não permite a leitura: segue com o último estado conhecido.
+            state = null;
+        }
+
+        ApplyRemoteState(state);
+        _needsRemoteResync = false;
+    }
+
+    private void ApplyRemoteState(RemoteProjectionState? state)
+    {
+        if (state is null)
+        {
+            return;
+        }
+
+        if (state.IsTextHidden is bool hidden)
+        {
+            IsTextHidden = hidden;
+            _isTextHiddenUnknown = false;
+        }
+
+        if (state.SlideIndex is int index
+            && Tracker is { } tracker
+            && string.Equals(state.PresentationId, tracker.Song.Id, StringComparison.Ordinal)
+            && (state.SlideCount is null || state.SlideCount == tracker.Song.Items.Count)
+            && index != tracker.CurrentIndex)
+        {
+            tracker.SetCurrentIndex(index);
+            tracker.ResetWindow();
+        }
+    }
+
+    /// <summary>
+    /// Sai do SHADOW MODE descartando o que foi apenas simulado e adotando o estado real do controlador.
+    /// Se a leitura falhar, lança a exceção e permanece em SHADOW MODE.
+    /// </summary>
+    public async Task EnterLiveModeAsync(CancellationToken cancellationToken = default)
+    {
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!_controller.ShadowMode)
+            {
+                return;
+            }
+
+            RemoteProjectionState? state = await _controller.GetProjectionStateAsync(cancellationToken).ConfigureAwait(false);
+
+            IsTextHidden = false;
+            _isTextHiddenUnknown = true;
+            _inLostSyncRecovery = false;
+            _consecutiveModerateVocalHits = 0;
+            _consecutiveOffSongChunks = 0;
+            _firstOffSongChunkSeconds = -1e9;
+            _lastAutoTransition = null;
+            _lastAutoBibleKey = null;
+            _lastManualBibleKey = null;
+            _lastAutoNavSignature = null;
+            CurrentBibleReference = null;
+            ReadingTracker.Reset();
+            Tracker?.SetCurrentIndex(0);
+            Tracker?.ResetWindow();
+            Tracker?.ResetTiming();
+            ApplyRemoteState(state);
+            _needsRemoteResync = false;
+            _controller.ShadowMode = false;
+        }
+        finally
+        {
+            _commandGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Projeta um versículo escolhido pelo operador, reexibindo o texto se ele estava preparado em backstage.
+    /// </summary>
+    public async Task ProjectManualVerseAsync(BibleReference reference, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(reference);
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnsureRemoteStateKnownAsync(cancellationToken).ConfigureAwait(false);
+            await SendCommandAsync(() => _controller.ShowVerseAsync(reference, cancellationToken)).ConfigureAwait(false);
+            if (IsBibleStagedHidden)
+            {
+                await SetTextHiddenCoreAsync(false, cancellationToken).ConfigureAwait(false);
+            }
+
+            RecordManualBibleProjection(reference);
+        }
+        finally
+        {
+            _commandGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Janela sem palavras novas. Devolve a troca de slide feita com o que ficou retido no cooldown, se houver.
+    /// </summary>
+    public async Task<AlignmentDecision?> OnSilenceTickAsync(
+        double timestampSeconds,
+        WindowTrace? trace = null,
+        bool applyHeldWords = true,
+        CancellationToken cancellationToken = default)
     {
         if (_lastObservedTimestampSeconds > -1e8 && timestampSeconds < _lastObservedTimestampSeconds)
         {
@@ -188,16 +371,85 @@ public sealed class LiveProjectionRunner
         _lastObservedTimestampSeconds = timestampSeconds;
         _consecutiveModerateVocalHits = 0;
 
-        if (IsPaused || !AutoHideInstrumental || Tracker is null || IsTextHidden)
+        if (applyHeldWords
+            && Tracker is { HasHeldWords: true }
+            && await TryApplyHeldWordsAsync(timestampSeconds, trace, cancellationToken).ConfigureAwait(false) is { } applied)
         {
-            return;
+            return applied;
         }
 
-        if (_lastVocalMatchSeconds > -1e8 && (timestampSeconds - _lastVocalMatchSeconds) >= InstrumentalHideSeconds)
+        if (!ShouldHideForInstrumental(timestampSeconds))
         {
-            await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
+            return null;
+        }
+
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EnsureRemoteStateKnownAsync(cancellationToken).ConfigureAwait(false);
+
+            // Reavalia: o operador pode ter pausado ou trocado de slide durante a espera.
+            if (ShouldHideForInstrumental(timestampSeconds))
+            {
+                await SetTextHiddenCoreAsync(true, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _commandGate.Release();
+        }
+
+        return null;
+    }
+
+    private async Task<AlignmentDecision?> TryApplyHeldWordsAsync(
+        double timestampSeconds,
+        WindowTrace? trace,
+        CancellationToken cancellationToken)
+    {
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (IsPaused || IsTextHidden || Tracker is null)
+            {
+                return null;
+            }
+
+            await EnsureRemoteStateKnownAsync(cancellationToken).ConfigureAwait(false);
+            SlideTracker tracker = Tracker;
+            SlideTrackerState preState = tracker.CaptureState();
+            if (tracker.ReevaluateHeldWords(timestampSeconds) is not { } decision)
+            {
+                return null;
+            }
+
+            trace?.MarkDecision(decision);
+            if (decision.Action == AlignmentAction.Hold)
+            {
+                return null;
+            }
+
+            await SendTransitionAsync(tracker, preState, decision, trace, cancellationToken).ConfigureAwait(false);
+            _lastVocalMatchSeconds = timestampSeconds;
+            _consecutiveOffSongChunks = 0;
+            _firstOffSongChunkSeconds = -1e9;
+            _lastAutoTransition = (decision.CurrentIndex, decision.TargetIndex, DateTimeOffset.UtcNow);
+            await RecordAutoTransitionAsync(decision.CurrentIndex, decision.TargetIndex, cancellationToken).ConfigureAwait(false);
+            return decision;
+        }
+        finally
+        {
+            _commandGate.Release();
         }
     }
+
+    private bool ShouldHideForInstrumental(double timestampSeconds) =>
+        !IsPaused
+        && AutoHideInstrumental
+        && Tracker is not null
+        && !IsTextHidden
+        && _lastVocalMatchSeconds > -1e8
+        && (timestampSeconds - _lastVocalMatchSeconds) >= InstrumentalHideSeconds;
 
     public void Pause() => IsPaused = true;
 
@@ -217,14 +469,28 @@ public sealed class LiveProjectionRunner
 
     public async Task SyncManualSlideAsync(int index, double? timestampSeconds = null, CancellationToken cancellationToken = default)
     {
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await SyncManualSlideCoreAsync(index, timestampSeconds, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _commandGate.Release();
+        }
+    }
+
+    private async Task SyncManualSlideCoreAsync(int index, double? timestampSeconds, CancellationToken cancellationToken)
+    {
+        await EnsureRemoteStateKnownAsync(cancellationToken).ConfigureAwait(false);
         if (IsTextHidden)
         {
-            await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+            await SetTextHiddenCoreAsync(false, cancellationToken).ConfigureAwait(false);
         }
 
         // Só confirma a mudança local no Tracker APÓS o comando ao controlador concluir com sucesso,
         // preservando a sincronização local/remota em caso de erro HTTP.
-        await _controller.GoToIndexAsync(index, cancellationToken).ConfigureAwait(false);
+        await SendCommandAsync(() => _controller.GoToIndexAsync(index, cancellationToken)).ConfigureAwait(false);
 
         double? effectiveTs = timestampSeconds
             ?? (_lastObservedTimestampSeconds > -1e8 ? _lastObservedTimestampSeconds : null);
@@ -262,17 +528,43 @@ public sealed class LiveProjectionRunner
     /// Reabre uma música no controlador pelo ID real retido (ShowLyrics / ShowSong).
     /// Em SHADOW MODE o controlador bloqueia escritas HTTP.
     /// </summary>
-    public Task ReopenSongAsync(string realSongId, int? initialIndex = null, CancellationToken cancellationToken = default)
+    public async Task ReopenSongAsync(string realSongId, int? initialIndex = null, CancellationToken cancellationToken = default)
     {
-        return _controller.ShowSongAsync(realSongId, initialIndex, cancellationToken);
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await SendCommandAsync(() => _controller.ShowSongAsync(realSongId, initialIndex, cancellationToken)).ConfigureAwait(false);
+        }
+        finally
+        {
+            _commandGate.Release();
+        }
     }
 
     public async Task<AlignmentDecision?> OnTranscriptAsync(TranscriptChunk chunk, CancellationToken cancellationToken = default)
+    {
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await OnTranscriptCoreAsync(chunk, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _commandGate.Release();
+        }
+    }
+
+    private async Task<AlignmentDecision?> OnTranscriptCoreAsync(TranscriptChunk chunk, CancellationToken cancellationToken)
     {
         if (IsPaused || Tracker is null)
         {
             return null;
         }
+
+        await EnsureRemoteStateKnownAsync(cancellationToken).ConfigureAwait(false);
+
+        // Mantém a mesma instância até o fim: a música pode ser trocada durante o envio HTTP.
+        SlideTracker tracker = Tracker;
 
         if (_lastObservedTimestampSeconds > -1e8 && chunk.TimestampSeconds < _lastObservedTimestampSeconds)
         {
@@ -281,17 +573,18 @@ public sealed class LiveProjectionRunner
 
         _lastObservedTimestampSeconds = chunk.TimestampSeconds;
 
-        SlideTrackerState preState = Tracker.CaptureState();
+        SlideTrackerState preState = tracker.CaptureState();
         bool wasRecoverySearch = IsTextHidden;
-        AlignmentDecision decision = Tracker.Update(chunk, isRecoverySearch: wasRecoverySearch);
+        AlignmentDecision decision = tracker.Update(chunk, isRecoverySearch: wasRecoverySearch);
 
-        bool isCooldownHold = decision.Action == AlignmentAction.Hold
-            && decision.Reason.StartsWith("Em cooldown", StringComparison.OrdinalIgnoreCase);
+        chunk.Trace?.MarkDecision(decision);
+
+        bool isCooldownHold = decision.IsCooldownHold;
         bool strongVocal = decision.Confidence >= _options.MinConfidence || decision.Action != AlignmentAction.Hold;
         bool moderateVocal = decision.Confidence >= VocalPresenceConfidence;
         int incomingTokenCount = TextNormalizer.Tokenize(chunk.Text).Length;
         double incomingBestScore = !strongVocal && !isCooldownHold && incomingTokenCount >= 2
-            ? Tracker.EvaluateIncomingChunkBestScore(chunk.Text)
+            ? tracker.EvaluateIncomingChunkBestScore(chunk.Text)
             : 1.0;
         bool isOffSongIncomingChunk = !strongVocal && !isCooldownHold && incomingTokenCount >= 2 && incomingBestScore < 0.44;
 
@@ -335,62 +628,39 @@ public sealed class LiveProjectionRunner
             _consecutiveModerateVocalHits = 0;
         }
 
-        try
+        // 1. Primeiro executa a troca de slide (se houver) — assim, ao sair do F9 em recuperação global,
+        //    o Holyrics já posiciona no slide correto ANTES de reexibir o texto (evita piscar slide antigo!).
+        if (decision.Action != AlignmentAction.Hold)
         {
-            // 1. Primeiro executa a troca de slide (se houver) — assim, ao sair do F9 em recuperação global,
-            //    o Holyrics já posiciona no slide correto ANTES de reexibir o texto (evita piscar slide antigo!).
-            if (decision.Action == AlignmentAction.Advance)
-            {
-                if (decision.TargetIndex == decision.CurrentIndex + 1)
-                {
-                    await _controller.NextSlideAsync(cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await _controller.GoToIndexAsync(decision.TargetIndex, cancellationToken).ConfigureAwait(false);
-                }
-            }
-            else if (decision.Action == AlignmentAction.Jump)
-            {
-                await _controller.GoToIndexAsync(decision.TargetIndex, cancellationToken).ConfigureAwait(false);
-            }
-
-            // 2. Controle de F9 (reexibir ao reencontrar a música ou ocultar em descompasso / instrumental)
-            if (IsTextHidden && (strongVocal || _consecutiveModerateVocalHits >= 2))
-            {
-                await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
-                _consecutiveModerateVocalHits = 0;
-                _inLostSyncRecovery = false;
-            }
-            else if (!strongVocal && !moderateVocal && !isCooldownHold
-                && AutoHideInstrumental && !IsTextHidden)
-            {
-                bool lostSyncConfirmed = _consecutiveOffSongChunks >= 3
-                    && _firstOffSongChunkSeconds > -1e8
-                    && (chunk.TimestampSeconds - _firstOffSongChunkSeconds) >= LostSyncHideSeconds;
-                bool instrumentalConfirmed = _lastVocalMatchSeconds > -1e8
-                    && (chunk.TimestampSeconds - _lastVocalMatchSeconds) >= InstrumentalHideSeconds;
-
-                if (lostSyncConfirmed || instrumentalConfirmed)
-                {
-                    await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
-                    if (lostSyncConfirmed)
-                    {
-                        _inLostSyncRecovery = true;
-                        Tracker.ResetWindow();
-                    }
-                }
-            }
+            await SendTransitionAsync(tracker, preState, decision, chunk.Trace, cancellationToken).ConfigureAwait(false);
         }
-        catch
-        {
-            // Em falha de envio (HTTP/rede), restaura o índice anterior do Tracker para não divergir do Holyrics.
-            if (decision.Action != AlignmentAction.Hold)
-            {
-                Tracker.RestoreState(preState);
-            }
 
-            throw;
+        // 2. Controle de F9: falhar aqui não desfaz a troca de slide, que já foi confirmada.
+        //    (reexibir ao reencontrar a música ou ocultar em descompasso / instrumental)
+        if (IsTextHidden && (strongVocal || _consecutiveModerateVocalHits >= 2))
+        {
+            await SetTextHiddenCoreAsync(false, cancellationToken).ConfigureAwait(false);
+            _consecutiveModerateVocalHits = 0;
+            _inLostSyncRecovery = false;
+        }
+        else if (!strongVocal && !moderateVocal && !isCooldownHold
+            && AutoHideInstrumental && !IsTextHidden)
+        {
+            bool lostSyncConfirmed = _consecutiveOffSongChunks >= 3
+                && _firstOffSongChunkSeconds > -1e8
+                && (chunk.TimestampSeconds - _firstOffSongChunkSeconds) >= LostSyncHideSeconds;
+            bool instrumentalConfirmed = _lastVocalMatchSeconds > -1e8
+                && (chunk.TimestampSeconds - _lastVocalMatchSeconds) >= InstrumentalHideSeconds;
+
+            if (lostSyncConfirmed || instrumentalConfirmed)
+            {
+                await SetTextHiddenCoreAsync(true, cancellationToken).ConfigureAwait(false);
+                if (lostSyncConfirmed)
+                {
+                    _inLostSyncRecovery = true;
+                    tracker.ResetWindow();
+                }
+            }
         }
 
         if (decision.Action != AlignmentAction.Hold && decision.CurrentIndex != decision.TargetIndex)
@@ -400,6 +670,36 @@ public sealed class LiveProjectionRunner
         }
 
         return decision;
+    }
+
+    private async Task SendTransitionAsync(
+        SlideTracker tracker,
+        SlideTrackerState preState,
+        AlignmentDecision decision,
+        WindowTrace? trace,
+        CancellationToken cancellationToken)
+    {
+        bool useRelativeAdvance = !_remoteIndexesReliable
+            && decision.Action == AlignmentAction.Advance
+            && decision.TargetIndex == decision.CurrentIndex + 1;
+
+        // Em SHADOW nada é enviado: não há tempo de resposta a medir.
+        WindowTrace? sendTrace = _controller.ShadowMode ? null : trace;
+        sendTrace?.MarkSendStarted();
+        try
+        {
+            await SendCommandAsync(() => useRelativeAdvance
+                ? _controller.NextSlideAsync(cancellationToken)
+                : _controller.GoToIndexAsync(decision.TargetIndex, cancellationToken)).ConfigureAwait(false);
+            sendTrace?.MarkSendFinished(failed: false);
+        }
+        catch
+        {
+            // A troca não foi confirmada: volta ao slide anterior.
+            sendTrace?.MarkSendFinished(failed: true);
+            tracker.RestoreState(preState);
+            throw;
+        }
     }
 
     private async Task RecordAutoTransitionAsync(int fromIndex, int toIndex, CancellationToken cancellationToken)
@@ -505,9 +805,11 @@ public sealed class LiveProjectionRunner
                 BibleParser.LastChapter);
         }
 
-        await _bibleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await EnsureRemoteStateKnownAsync(cancellationToken).ConfigureAwait(false);
+
             BibleReference? cur = CurrentBibleReference;
             if (cur is null)
             {
@@ -538,10 +840,10 @@ public sealed class LiveProjectionRunner
                     Note: boundaryNote);
             }
 
-            await _controller.ShowVerseAsync(targetRef, cancellationToken).ConfigureAwait(false);
+            await SendCommandAsync(() => _controller.ShowVerseAsync(targetRef, cancellationToken)).ConfigureAwait(false);
             if (IsBibleStagedHidden)
             {
-                await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                await SetTextHiddenCoreAsync(false, cancellationToken).ConfigureAwait(false);
             }
 
             double ts = timestampSeconds ?? (_lastObservedTimestampSeconds > -1e8 ? _lastObservedTimestampSeconds : 0.0);
@@ -560,7 +862,7 @@ public sealed class LiveProjectionRunner
         }
         finally
         {
-            _bibleGate.Release();
+            _commandGate.Release();
         }
     }
 
@@ -586,9 +888,11 @@ public sealed class LiveProjectionRunner
                 BibleParser.LastChapter);
         }
 
-        await _bibleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await EnsureRemoteStateKnownAsync(cancellationToken).ConfigureAwait(false);
+
             if (_lastObservedTimestampSeconds > -1e8 && timestampSeconds < _lastObservedTimestampSeconds)
             {
                 _lastAutoNavSeconds = -1e9;
@@ -666,10 +970,10 @@ public sealed class LiveProjectionRunner
             }
 
             // Só confirma referência e deduplicação APÓS o envio ao controlador concluir com sucesso.
-            await _controller.ShowVerseAsync(targetRef, cancellationToken).ConfigureAwait(false);
+            await SendCommandAsync(() => _controller.ShowVerseAsync(targetRef, cancellationToken)).ConfigureAwait(false);
             if (IsBibleStagedHidden)
             {
-                await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                await SetTextHiddenCoreAsync(false, cancellationToken).ConfigureAwait(false);
             }
 
             CurrentBibleReference = targetRef;
@@ -691,7 +995,7 @@ public sealed class LiveProjectionRunner
         }
         finally
         {
-            _bibleGate.Release();
+            _commandGate.Release();
         }
     }
 
@@ -707,9 +1011,11 @@ public sealed class LiveProjectionRunner
         bool autoProject = true,
         CancellationToken cancellationToken = default)
     {
-        await _bibleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await EnsureRemoteStateKnownAsync(cancellationToken).ConfigureAwait(false);
+
             _lastObservedTimestampSeconds = timestampSeconds;
             BibleReference? parsed = BibleParser.Parse(text, timestampSeconds);
             if (parsed is null)
@@ -766,10 +1072,10 @@ public sealed class LiveProjectionRunner
             }
 
             // Só grava a referência ativa e a deduplicação APÓS o envio bem-sucedido para não suprimir retry em caso de falha
-            await _controller.ShowVerseAsync(resolved, cancellationToken).ConfigureAwait(false);
+            await SendCommandAsync(() => _controller.ShowVerseAsync(resolved, cancellationToken)).ConfigureAwait(false);
             if (IsBibleStagedHidden)
             {
-                await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                await SetTextHiddenCoreAsync(false, cancellationToken).ConfigureAwait(false);
             }
 
             CurrentBibleReference = resolved;
@@ -790,7 +1096,7 @@ public sealed class LiveProjectionRunner
         }
         finally
         {
-            _bibleGate.Release();
+            _commandGate.Release();
         }
     }
 
@@ -964,9 +1270,11 @@ public sealed class LiveProjectionRunner
                 BibleParser.LastChapter);
         }
 
-        await _bibleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            await EnsureRemoteStateKnownAsync(cancellationToken).ConfigureAwait(false);
+
             if (!AutoAdvanceBibleReading || IsPaused || CurrentBibleReference is null)
             {
                 return new BibleProjectionResult(
@@ -1014,10 +1322,10 @@ public sealed class LiveProjectionRunner
                 {
                     case BibleReadingAction.AdvanceGraceVisible when decision.TargetReference is not null:
                     {
-                        await _controller.ShowVerseAsync(decision.TargetReference, cancellationToken).ConfigureAwait(false);
+                        await SendCommandAsync(() => _controller.ShowVerseAsync(decision.TargetReference, cancellationToken)).ConfigureAwait(false);
                         if (IsTextHidden)
                         {
-                            await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                            await SetTextHiddenCoreAsync(false, cancellationToken).ConfigureAwait(false);
                         }
 
                         CurrentBibleReference = decision.TargetReference;
@@ -1037,7 +1345,7 @@ public sealed class LiveProjectionRunner
 
                     case BibleReadingAction.HideGraceToBackstage:
                     {
-                        await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
+                        await SetTextHiddenCoreAsync(true, cancellationToken).ConfigureAwait(false);
                         BibleReference target = decision.TargetReference ?? CurrentBibleReference;
 
                         return new BibleProjectionResult(
@@ -1051,8 +1359,17 @@ public sealed class LiveProjectionRunner
 
                     case BibleReadingAction.StageNextHidden when decision.TargetReference is not null:
                     {
-                        await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
-                        await _controller.ShowVerseAsync(decision.TargetReference, cancellationToken).ConfigureAwait(false);
+                        bool wasHidden = IsTextHidden;
+                        await SetTextHiddenCoreAsync(true, cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            await SendCommandAsync(() => _controller.ShowVerseAsync(decision.TargetReference, cancellationToken)).ConfigureAwait(false);
+                        }
+                        catch when (!wasHidden)
+                        {
+                            await TryRevealTextAsync(cancellationToken).ConfigureAwait(false);
+                            throw;
+                        }
 
                         CurrentBibleReference = decision.TargetReference;
                         BibleParser.SetContext(decision.TargetReference.Book, decision.TargetReference.Chapter, timestampSeconds);
@@ -1071,10 +1388,10 @@ public sealed class LiveProjectionRunner
 
                     case BibleReadingAction.AdvanceVisible when decision.TargetReference is not null:
                     {
-                        await _controller.ShowVerseAsync(decision.TargetReference, cancellationToken).ConfigureAwait(false);
+                        await SendCommandAsync(() => _controller.ShowVerseAsync(decision.TargetReference, cancellationToken)).ConfigureAwait(false);
                         if (IsTextHidden)
                         {
-                            await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                            await SetTextHiddenCoreAsync(false, cancellationToken).ConfigureAwait(false);
                         }
 
                         CurrentBibleReference = decision.TargetReference;
@@ -1094,7 +1411,7 @@ public sealed class LiveProjectionRunner
 
                     case BibleReadingAction.RevealStagedVerse when decision.TargetReference is not null:
                     {
-                        await SetTextHiddenAsync(false, cancellationToken).ConfigureAwait(false);
+                        await SetTextHiddenCoreAsync(false, cancellationToken).ConfigureAwait(false);
                         CurrentBibleReference = decision.TargetReference;
                         BibleParser.SetContext(decision.TargetReference.Book, decision.TargetReference.Chapter, timestampSeconds);
 
@@ -1109,7 +1426,7 @@ public sealed class LiveProjectionRunner
 
                     case BibleReadingAction.HideAtEndOfChapter:
                     {
-                        await SetTextHiddenAsync(true, cancellationToken).ConfigureAwait(false);
+                        await SetTextHiddenCoreAsync(true, cancellationToken).ConfigureAwait(false);
 
                         return new BibleProjectionResult(
                             BibleProjectionStatus.HiddenEndOfChapter,
@@ -1138,7 +1455,22 @@ public sealed class LiveProjectionRunner
         }
         finally
         {
-            _bibleGate.Release();
+            _commandGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Desfaz o F9 quando o versículo seguinte não pôde ser preparado, para a igreja não ficar sem texto.
+    /// </summary>
+    private async Task TryRevealTextAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await SetTextHiddenCoreAsync(false, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // A falha original é a que interessa ao operador; o próximo comando relê o estado real.
         }
     }
 

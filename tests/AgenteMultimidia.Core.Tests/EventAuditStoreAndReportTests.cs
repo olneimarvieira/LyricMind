@@ -332,6 +332,76 @@ public sealed class EventAuditStoreAndReportTests : IDisposable
         Assert.Empty(await store.ListEventsAsync());
     }
 
+    [Fact]
+    public async Task Store_NeverDeletesFilesFromOtherPrograms()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string foreign = Path.Combine(_tempDir, "dataset.jsonl");
+        string foreignEval = Path.Combine(_tempDir, "outro.eval.json");
+        await File.WriteAllTextAsync(foreign, "{\"entryId\":\"x\",\"valor\":1}\n");
+        await File.WriteAllTextAsync(foreignEval, "{}");
+        File.SetLastWriteTimeUtc(foreign, DateTime.UtcNow.AddYears(-1));
+
+        JsonlEventAuditStore store = new(_tempDir);
+        EventAuditRecorder recorder = new(store) { IsEnabled = true };
+        recorder.ConfigureEvent("2026-12-20_culto", "Culto");
+        await recorder.RecordTranscriptChunkAsync("c1", "Worship", "texto", "texto", 1.0, 100, shadowMode: true);
+
+        Assert.Equal(0, await store.PruneExpiredEventsAsync(1));
+        Assert.Equal(1, await store.DeleteAllEventsAsync());
+        Assert.True(File.Exists(foreign));
+        Assert.True(File.Exists(foreignEval));
+        Assert.Empty(await store.ListEventsAsync());
+    }
+
+    [Fact]
+    public async Task Store_MigratesOnlyOwnLogsToSubfolder_AndKeepsFolderPermissions()
+    {
+        Directory.CreateDirectory(_tempDir);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(_tempDir, (UnixFileMode)0b111_101_101);
+        }
+
+        JsonlEventAuditStore legacy = new(_tempDir);
+        EventAuditRecorder recorder = new(legacy) { IsEnabled = true };
+        recorder.ConfigureEvent("2026-12-20_culto", "Culto");
+        await recorder.RecordTranscriptChunkAsync("c1", "Worship", "texto", "texto", 1.0, 100, shadowMode: true);
+        string entryId = (await legacy.LoadReportAsync("2026-12-20_culto")).Entries[0].EntryId;
+        await legacy.SaveEvaluationAsync("2026-12-20_culto", new AuditEntryEvaluation(entryId, AuditVerdict.Correct, DateTimeOffset.UtcNow));
+        string foreign = Path.Combine(_tempDir, "dataset.jsonl");
+        await File.WriteAllTextAsync(foreign, "{\"valor\":1}\n");
+
+        JsonlEventAuditStore store = new();
+        store.SetStorageDirectory(_tempDir);
+        Assert.Equal(1, await store.MigrateLegacyLogsAsync());
+        Assert.Equal(0, await store.MigrateLegacyLogsAsync());
+
+        EventAuditReport report = await store.LoadReportAsync("2026-12-20_culto");
+        Assert.Single(report.Entries);
+        Assert.Single(report.Evaluations);
+        Assert.True(File.Exists(foreign));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal((UnixFileMode)0b111_101_101, File.GetUnixFileMode(_tempDir));
+            Assert.Equal((UnixFileMode)0b111_000_000, File.GetUnixFileMode(store.StorageDirectory));
+        }
+    }
+
+    [Fact]
+    public async Task Store_PreservesCorruptedEvaluationsBeforeOverwriting()
+    {
+        JsonlEventAuditStore store = new(_tempDir);
+        Directory.CreateDirectory(_tempDir);
+        await File.WriteAllTextAsync(Path.Combine(_tempDir, "ev.eval.json"), "{quebrado");
+
+        await store.SaveEvaluationAsync("ev", new AuditEntryEvaluation("e1", AuditVerdict.Correct, DateTimeOffset.UtcNow));
+
+        string backup = Assert.Single(Directory.GetFiles(_tempDir, "ev.eval.json.corrompido-*"));
+        Assert.Equal("{quebrado", await File.ReadAllTextAsync(backup));
+        Assert.Contains("e1", await File.ReadAllTextAsync(Path.Combine(_tempDir, "ev.eval.json")));
+    }
+
     private sealed class FailingAuditStore : IEventAuditStore
     {
         public string StorageDirectory => "/dev/null";
@@ -344,6 +414,8 @@ public sealed class EventAuditStoreAndReportTests : IDisposable
         public Task SaveEvaluationAsync(string eventId, AuditEntryEvaluation evaluation, CancellationToken cancellationToken = default) =>
             throw new IOException("Disco cheio simulado");
         public Task<int> PruneExpiredEventsAsync(int retentionDays, CancellationToken cancellationToken = default) =>
+            Task.FromResult(0);
+        public Task<int> DeleteAllEventsAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(0);
         public Task DeleteEventAsync(string eventId, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
